@@ -1,0 +1,76 @@
+# media-intake-doctor 配置示例
+# 复制为 config.toml 后修改；容器内路径为 /config/config.toml
+# 所有凭据都可用环境变量覆盖，推荐用环境变量注入，避免写进文件。
+
+# 每天执行时刻（5 段 cron，仅支持「分 时 * * *」或「*/N * * * *」）
+schedule = "10 7 * * *"
+
+# 媒体库根目录（容器内路径），必须与 MoviePilot 的 dest 路径前缀一致
+library_root = "/media"
+
+# 入库核对窗口：只看最近 N 天的成功记录
+window_days = 2
+
+# 元数据检测窗口：最近 N 天入库的条目
+metadata_window_days = 7
+
+# 安全总开关：true = 只读，只出报告；false = 允许刷新等写操作
+# 命令行 --apply 可临时覆盖为 false，--dry-run 可强制为 true
+dry_run = true
+
+state_dir = "/config/state"
+report_dir = "/config/reports"
+log_dir = "/config/logs"
+report_keep_days = 30
+
+[limits]
+# 单轮最多刷新多少部剧集，防止一次打爆 Emby
+refresh_series_per_run = 10
+# 单轮最多列多少个 115 目录（115 默认关闭，开启后生效）
+list_dirs_per_run = 20
+# 单条失败记录累计重试上限
+retry_max_attempts = 3
+# 单轮总超时（分钟），超时后不再发起新请求
+total_timeout_minutes = 20
+http_timeout_seconds = 15
+http_retries = 2
+
+[moviepilot]
+enabled = true
+# 例：http://192.168.1.10:3000
+url = ""
+# MoviePilot 设置 → API → 令牌
+token = ""
+# 可选：API 不可用时直读 sqlite（只读打开）
+sqlite_path = ""
+page_size = 100
+max_pages = 20
+
+[emby]
+enabled = true
+# 例：http://192.168.1.10:8096
+url = ""
+# Emby 后台 → API 密钥
+token = ""
+user_id = ""
+
+[cms]
+# cloud-media-sync 增量记录，默认关闭
+enabled = false
+sqlite_path = ""
+
+[p115]
+# 115 目录巡检，默认关闭；开启会显著增加风控风险
+enabled = false
+cookie_file = ""
+interval_seconds = 1.2
+
+[notify]
+# none / serverchan / webhook
+type = "none"
+# Server酱 SendKey
+key = ""
+# 通用 Webhook 地址，POST JSON：{title, content, source}
+webhook_url = ""
+# 推送里最多列多少条异常
+max_items = 15

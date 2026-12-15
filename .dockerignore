@@ -1,0 +1,14 @@
+.git
+.github
+__pycache__
+*.pyc
+*.pyo
+*.log
+config.toml
+config.local.toml
+state/
+reports/
+logs/
+.env
+*.bak
+.DS_Store

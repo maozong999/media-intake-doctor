@@ -1,0 +1,32 @@
+services:
+  intake-doctor:
+    image: maozong999/media-intake-doctor:latest
+    container_name: intake-doctor
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      TZ: Asia/Shanghai
+      # 凭据走环境变量，不落配置文件
+      MPL_URL: http://moviepilot:3000
+      MPL_TOKEN: ${MPL_TOKEN}
+      EMBY_URL: http://emby:8096
+      EMBY_TOKEN: ${EMBY_TOKEN}
+      NOTIFY_TYPE: serverchan
+      NOTIFY_KEY: ${NOTIFY_KEY}
+      # 默认只读；确认无误后再改成 false
+      INTAKE_DRY_RUN: "true"
+    volumes:
+      # 媒体库只读挂载，容器无法改动任何媒体文件
+      # 改成你自己的媒体库绝对路径；容器内 uid 10001 需可读
+      - /path/to/your/library:/media:ro
+      # 配置与报告目录可写
+      - ./config:/config
+    tmpfs:
+      - /tmp:size=16m
+    # 常驻调度；只想跑一次可改成 ["--once"]
+    command: ["--daemon"]

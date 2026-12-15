@@ -1,0 +1,30 @@
+FROM python:3.12-alpine
+
+LABEL org.opencontainers.image.title="media-intake-doctor" \
+      org.opencontainers.image.description="媒体入库体检：MoviePilot → 本地 strm → Emby 三层核对" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/maozong999/media-intake-doctor"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app \
+    TZ=Asia/Shanghai
+
+# 运行期零第三方依赖，也不需要 tzdata：时间统一由 app/clock.py 按 UTC+8 计算
+RUN addgroup -g 10001 -S app \
+ && adduser -u 10001 -S -G app -h /app app \
+ && mkdir -p /app /config/state /config/reports /config/logs /media \
+ && chown -R app:app /app /config
+
+WORKDIR /app
+COPY --chown=app:app app ./app
+
+USER app
+
+VOLUME ["/config"]
+
+HEALTHCHECK --interval=5m --timeout=15s --start-period=30s \
+  CMD python -c "import app.main" || exit 1
+
+ENTRYPOINT ["python", "-m", "app.main"]
+CMD ["--daemon"]
