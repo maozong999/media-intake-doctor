@@ -26,6 +26,9 @@ USER app
 
 VOLUME ["/config"]
 
+# 网页控制台端口（默认关闭；需 web.enabled=true 且设置口令才会监听）
+EXPOSE 8080
+
 # 健康检查看的是「最近一次运行是否成功且未过期」，不是进程是否活着：
 # 调度卡死、连续失败都会让容器变 unhealthy，便于外部监控发现。
 HEALTHCHECK --interval=5m --timeout=20s --start-period=2m --retries=3 \

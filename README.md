@@ -86,7 +86,7 @@ GitHub Container Registry：
 docker pull ghcr.io/maozong999/media-intake-doctor:latest
 ```
 
-标签规则：`latest`、`0.2.0`、`0.2`、`sha-xxxxxxx`。
+标签规则：`latest`、`0.3.0`、`0.3`、`sha-xxxxxxx`。
 
 ### docker compose（推荐）
 
@@ -152,6 +152,79 @@ docker exec intake-doctor python -m app.main --once --apply
 docker exec intake-doctor python -m app.main --health
 ```
 
+## 网页控制台（可选）
+
+镜像内置一个零依赖的网页控制台，**默认关闭**。开启后可以看概览、翻报告、改配置、手动跑任务，不用再 `docker exec`。
+
+公开部署前必须做两件事：设置口令、放在反向代理后面。
+
+```bash
+# 1. 生成口令哈希（不会把明文写进配置）
+docker run --rm fengshuming/media-intake-doctor:latest --set-password '你的口令'
+
+# 2. 写进 config.toml
+[web]
+enabled = true
+bind = "0.0.0.0"
+port = 8080
+password_hash = "pbkdf2_sha256$240000$..."
+allow_apply = false
+```
+
+也可以只给环境变量，容器启动时即时哈希、不落盘：
+
+```bash
+-e INTAKE_WEB_ENABLED=true -e INTAKE_WEB_PASSWORD='你的口令'
+```
+
+页面：
+
+| 路径 | 内容 |
+| --- | --- |
+| `/` | 概览：最近体检、异常条目、strm 缺口、重复季目录、任务节奏 |
+| `/reports` | 报告列表，按任务分类，可在线看 Markdown |
+| `/jobs` | 定时任务表：节奏、下次、上次结果，可立即运行 / 停用启用 |
+| `/config` | 配置表单：媒体库、MoviePilot、Emby、CMS、通知、任务、忽略规则、改口令 |
+
+安全措施：
+
+- 口令只存 PBKDF2-SHA256 哈希（24 万次迭代），校验用 `hmac.compare_digest`
+- 会话是 HMAC 签名 Cookie，`HttpOnly` + `SameSite=Lax`，反代 HTTPS 下自动加 `Secure`
+- 所有写操作校验 CSRF token；请求体上限 256KB
+- 同 IP 连续失败按指数退避锁定，默认 5 次锁 5 分钟
+- 响应头带 CSP（`default-src 'none'`）、`X-Frame-Options: DENY`、`no-store`
+- 配置保存先写临时文件并完整校验，通过后才原子替换，失败不留半截配置
+- 网页触发任务默认只读：只有 `web.allow_apply=true` 且 `dry_run=false` 才允许写操作
+- 页面零 JavaScript，全部服务端渲染，动态内容先 HTML 转义
+
+## 内置定时任务
+
+一个容器可以跑多个任务，各自独立节奏，互不阻塞（单工作线程串行执行，避免同时打爆 Emby）。
+
+| 任务 | 做什么 | 写操作 |
+| --- | --- | --- |
+| `intake` | 入库体检：MoviePilot → 本地 strm → Emby | 仅 `--apply` 时刷新元数据 |
+| `metadata` | Emby 元数据新鲜度检查 | 只读 |
+| `cms` | CMS 增量记录与本地文件核对 | 只读 |
+| `strm_gap` | strm 缺口巡检（按 MoviePilot 记录对本地） | 只读 |
+| `season_dup` | 重复季目录巡检（`Season 1` / `S01` / `第1季`） | 只读，不删任何目录 |
+
+```toml
+[[jobs]]
+name = "intake"
+schedule = "10 7 * * *"
+enabled = true
+
+[[jobs]]
+name = "strm_gap"
+schedule = "40 7 * * *"
+enabled = true
+```
+
+不写 `[[jobs]]` 时，顶层 `schedule` 会被当成一个 `intake` 任务，0.2.x 配置可直接升级。
+
+刻意**没有**内置的能力：115 目录巡检、自动删除重复目录、自动补建 strm。前两个会带来风控与不可逆风险，第三个需要跨容器调用，都留给宿主机侧自行处理。
+
 ## 配置
 
 配置文件默认 `/config/config.toml`，完整示例见 [config.example.toml](config.example.toml)。
@@ -172,6 +245,9 @@ docker exec intake-doctor python -m app.main --health
 | `cms.strict` | `false` | CMS 孤儿记录是否计入异常 |
 | `notify.only_changes` | `true` | 只推新增异常与恢复项 |
 | `ignore.paths` / `ignore.titles` | `[]` | 长期异常静音 |
+| `[[jobs]]` | 无 | 多任务配置；不写则顶层 `schedule` 作为单个 `intake` 任务 |
+| `web.enabled` | `false` | 网页控制台开关，开启必须配口令 |
+| `web.allow_apply` | `false` | 网页是否允许触发写操作 |
 
 ### 环境变量
 
@@ -188,6 +264,9 @@ docker exec intake-doctor python -m app.main --health
 | `EMBY_URL` / `EMBY_TOKEN` | `[emby]` |
 | `CMS_ENABLED` / `CMS_SQLITE` | `[cms]` |
 | `NOTIFY_TYPE` / `NOTIFY_KEY` / `NOTIFY_WEBHOOK` | `[notify]` |
+| `INTAKE_WEB_ENABLED` / `INTAKE_WEB_BIND` / `INTAKE_WEB_PORT` | `[web]` |
+| `INTAKE_WEB_PASSWORD` | 网页口令明文，启动时即时哈希，不落盘 |
+| `INTAKE_WEB_ALLOW_APPLY` | `web.allow_apply` |
 
 ## 报告
 
@@ -213,7 +292,8 @@ docker exec intake-doctor python -m app.main --health
 - **Emby 分页拉取**：`/Items` 按 `StartIndex/Limit` 分页，大库不会一次拉全量超时；只对匹配到的剧拉分集，并按 `emby_workers` 并发。
 - **MoviePilot 翻页提前收敛**：记录按时间倒序，翻到早于窗口的页就停，不会为了 2 天窗口翻 20 页。
 - **状态文件原子写**：`os.replace` + 600 权限，避免断电产生半截 JSON。
-- **健康检查看业务**：`--health` 判断最近一次运行是否成功且未超过 2 个调度周期，调度卡死会变 unhealthy。
+- **健康检查看业务**：`--health` 判断最近一次运行是否成功且未超过 2 个调度周期，调度卡死会变 unhealthy；只开巡检任务时改看调度器里最近一次任务结果。
+- **网页零依赖**：`http.server` + 手写模板，不引入 Flask/FastAPI，镜像体积不变。
 
 ## 已知限制
 

@@ -9,8 +9,8 @@ jobs:
       - name: 检查 Docker Hub 与 GHCR 清单
         run: |
           set -x
-          docker manifest inspect fengshuming/media-intake-doctor:0.2.0 | head -40
+          docker manifest inspect fengshuming/media-intake-doctor:0.3.0 | head -40
           docker manifest inspect fengshuming/media-intake-doctor:latest | head -40
-          docker manifest inspect ghcr.io/maozong999/media-intake-doctor:0.2.0 | head -40
-          docker pull fengshuming/media-intake-doctor:0.2.0
-          docker run --rm fengshuming/media-intake-doctor:0.2.0 --version
+          docker manifest inspect ghcr.io/maozong999/media-intake-doctor:0.3.0 | head -40
+          docker pull fengshuming/media-intake-doctor:0.3.0
+          docker run --rm fengshuming/media-intake-doctor:0.3.0 --version

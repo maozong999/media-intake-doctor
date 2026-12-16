@@ -25,6 +25,26 @@ AIGC:
 - CMS 数据库以 `mode=ro` 只读打开，不写库、不改表
 - 通知默认只推「新增异常」与「已恢复」，持续异常不重复打扰
 
+## 网页控制台
+
+网页控制台默认关闭，开启后它就是一个能改配置、能触发任务的入口，按「公网可访问」的标准做防护：
+
+- 未设置口令时 `web.enabled = true` 会直接启动失败，不存在「无口令管理界面」
+- 口令只存 PBKDF2-SHA256（24 万次迭代，随机盐），校验用 `hmac.compare_digest`
+- 会话为 HMAC-SHA256 签名 Cookie，`HttpOnly`、`SameSite=Lax`，反代 HTTPS 下加 `Secure`；签名密钥落盘 600 权限
+- 所有 POST 校验 CSRF token；请求体上限 256KB
+- 同 IP 连续失败指数退避锁定（默认 5 次 / 5 分钟），未配置口令时也走一次哈希，避免响应时间泄露
+- 响应头：CSP `default-src 'none'`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`
+- 页面零 JavaScript，全部服务端渲染，所有动态内容先 HTML 转义；报告文件读取限定在报告目录内，拒绝路径穿越
+- 配置保存先写临时文件并完整校验，通过后才原子替换；密钥字段留空表示保持不变，不会因保存表单被清空
+- 网页触发任务默认只读，只有 `web.allow_apply = true` 且 `dry_run = false` 才允许写操作
+
+部署建议：
+
+- 只监听内网或 `127.0.0.1`，对外用 Nginx/Caddy 反代并启用 HTTPS
+- 不要把 8080 直接映射到公网；如需公网访问，在反代层再加一层认证或 IP 白名单
+- 口令不要与其它服务复用；怀疑泄露时用 `--set-password` 重新生成哈希并重启
+
 ## 报告漏洞
 
 请**不要**在公开 issue 中提交以下内容：

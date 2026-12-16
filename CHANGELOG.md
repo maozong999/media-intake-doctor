@@ -1,5 +1,47 @@
 # 更新日志
 
+## 0.3.0
+
+把「只能 docker exec 看报告」变成「打开网页就能用」，同时把宿主机上散落的巡检脚本收进镜像。测试从 31 项扩到 46 项。
+
+### 新增：网页控制台（默认关闭）
+
+- 登录页 + 会话鉴权：PBKDF2-SHA256 口令哈希、HMAC 签名 Cookie、CSRF 校验、同 IP 失败锁定
+- 概览页：最近体检、异常条目、本地/Emby 缺集、新增与恢复、strm 缺口、重复季目录、任务节奏
+- 报告页：按任务分类列出历史报告，在线渲染 Markdown，读取限定在报告目录内
+- 任务页：查看节奏/下次/上次结果，可立即运行、停用启用
+- 配置页：媒体库、MoviePilot、Emby、CMS、通知、任务、忽略规则、改口令；保存前完整校验，失败不留半截配置
+- 安全响应头：CSP、`X-Frame-Options: DENY`、`nosniff`、`no-referrer`、`no-store`
+- 零 JavaScript、零第三方依赖，镜像体积不变
+- `--set-password` 生成口令哈希；`INTAKE_WEB_PASSWORD` 支持启动时即时哈希、不落盘
+- 网页触发任务默认只读，需 `web.allow_apply=true` 且 `dry_run=false`
+
+### 新增：多任务调度
+
+- `[[jobs]]` 配置多个任务，各自独立 cron，单工作线程串行执行，避免同时打爆 Emby
+- 内置任务：`intake`（入库体检）、`metadata`（元数据新鲜度）、`cms`（CMS 只读核对）、`strm_gap`（strm 缺口）、`season_dup`（重复季目录）
+- 任务状态落盘 `state/jobs.json`，重启后保留上次结果
+- 不写 `[[jobs]]` 时，顶层 `schedule` 自动作为单个 `intake` 任务，0.2.x 配置可直接升级
+- 非体检任务写独立报告 `latest-<kind>.md/json`，不覆盖 `latest.md`
+
+### 新增：巡检任务（全部只读）
+
+- `strm_gap`：按 MoviePilot 整理记录核对本地 strm/媒体文件，输出 `missing_strm`、`missing_file`、`dir_missing`、`local_unreadable`；不访问 115
+- `season_dup`：识别 `Season 1` / `Season 01` / `S01` / `第1季` 等重复季目录；只报告，不删除、不移动
+
+### 变更
+
+- `--daemon` 改为统一调度器，支持多任务；`--web` 单独启动网页控制台
+- `--health` 在只开巡检任务时，改看调度器里最近一次任务结果
+- Dockerfile 暴露 8080；compose 增加 `127.0.0.1:8080` 映射与网页环境变量
+- `config.example.toml` 增加 `[[jobs]]` 与 `[web]` 示例
+
+### 刻意不做
+
+- 不内置 115 目录巡检（风控风险）
+- 不内置重复目录自动删除（不可逆）
+- 不内置 strm 自动补建（需跨容器调用）
+
 ## 0.2.0
 
 以「把 0.1.x 里说得到但做不到的地方补齐」为目标的重构版本。核心逻辑重写，测试从 11 项扩到 28 项。

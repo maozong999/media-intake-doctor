@@ -14,7 +14,7 @@ from typing import Any
 
 from . import clock
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PREFIXES = ("report-", "todo-")
 
 
@@ -68,6 +68,35 @@ def write(report_dir: str, payload: dict[str, Any], *, keep_days: int = 30) -> d
         "markdown": str(md_path),
         "latest_json": str(directory / "latest.json"),
         "latest_md": str(directory / "latest.md"),
+    }
+
+
+def write_kind(report_dir: str, kind: str, payload: dict[str, Any], md_text: str,
+               *, keep_days: int = 30) -> dict[str, str]:
+    """写「非体检」任务的报告：report-<kind>-<时间>.md/json + latest-<kind>.*。
+
+    体检报告仍走 write()，保持 latest.md 语义不变；其他任务各自有 latest，
+    网页上按任务名取最新一份即可，互不覆盖。
+    """
+    directory = Path(report_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = str(payload.get("stamp") or clock.now().strftime("%Y-%m-%d %H:%M:%S"))
+    slug = stamp.replace(":", "").replace(" ", "-")
+
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    json_path = directory / f"report-{kind}-{slug}.json"
+    md_path = directory / f"report-{kind}-{slug}.md"
+    _atomic(json_path, json_text)
+    _atomic(md_path, md_text)
+    _atomic(directory / f"latest-{kind}.json", json_text)
+    _atomic(directory / f"latest-{kind}.md", md_text)
+    _cleanup(directory, keep_days)
+
+    return {
+        "json": str(json_path),
+        "markdown": str(md_path),
+        "latest_json": str(directory / f"latest-{kind}.json"),
+        "latest_md": str(directory / f"latest-{kind}.md"),
     }
 
 

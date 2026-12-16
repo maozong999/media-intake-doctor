@@ -23,6 +23,13 @@ services:
       NOTIFY_KEY: ${NOTIFY_KEY}
       # 默认只读；确认无误后再改成 false
       INTAKE_DRY_RUN: "true"
+      # 网页控制台：默认关闭。开启前务必设置口令，否则任何人都能改配置、触发任务。
+      # 口令也可写进 config.toml 的 web.password_hash（用 --set-password 生成）。
+      INTAKE_WEB_ENABLED: "false"
+      INTAKE_WEB_PASSWORD: ${INTAKE_WEB_PASSWORD:-}
+    ports:
+      # 只绑本机回环；公网访问请走反向代理 + HTTPS
+      - "127.0.0.1:8080:8080"
     volumes:
       # 媒体库只读挂载，容器无法改动任何媒体文件
       # 改成你自己的媒体库绝对路径；容器内 uid 10001 需可读

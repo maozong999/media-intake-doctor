@@ -86,3 +86,45 @@ only_changes = true
 paths = []
 # 标题关键字匹配
 titles = []
+
+# ---------------------------------------------------------------- 定时任务
+# 每个 [[jobs]] 是一个独立任务，各自有自己的节奏；不写这一段时，
+# 顶层 schedule 会被当成一个 intake 任务（兼容 0.2.x 配置）。
+# 可选 name：
+#   intake      入库体检（MoviePilot → 本地 strm → Emby）
+#   metadata    Emby 元数据新鲜度检查（只读）
+#   cms         CMS 记录与本地文件核对（只读）
+#   strm_gap    strm 缺口巡检（只读，不访问 115）
+#   season_dup  重复季目录巡检（只读，不删除任何目录）
+[[jobs]]
+name = "intake"
+schedule = "10 7 * * *"
+enabled = true
+
+[[jobs]]
+name = "strm_gap"
+schedule = "40 7 * * *"
+enabled = true
+
+[[jobs]]
+name = "season_dup"
+schedule = "0 8 * * *"
+enabled = false
+
+# ---------------------------------------------------------------- 网页控制台
+# 默认关闭。公开部署必须设置口令，否则任何人都能改配置、触发任务。
+# 生成口令哈希：docker run --rm -v $PWD/config:/config <镜像> --set-password '你的口令'
+# 也可以只给环境变量 INTAKE_WEB_PASSWORD，容器启动时即时哈希，不落盘。
+[web]
+enabled = false
+# 容器内监听地址；对外暴露请用 compose 的 ports 映射，并放在反代后面
+bind = "0.0.0.0"
+port = 8080
+password_hash = ""
+# 登录会话有效期（小时）
+session_hours = 12
+# 是否允许网页上触发「写操作」（刷新元数据）。默认 false，只读查看。
+allow_apply = false
+# 同一 IP 连续失败多少次后锁定，以及锁定时长（秒）
+max_login_failures = 5
+lockout_seconds = 300

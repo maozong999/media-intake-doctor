@@ -23,6 +23,18 @@ class ConfigError(Exception):
     """配置缺失或非法。"""
 
 
+# 镜像内置的定时任务。名字固定，避免网页上出现「配置了但没实现」的假任务。
+JOB_NAMES = ("intake", "metadata", "cms", "strm_gap", "season_dup")
+
+JOB_LABELS = {
+    "intake": "入库体检（MoviePilot → 本地 strm → Emby）",
+    "metadata": "元数据新鲜度（nfo 有内容但 Emby 未生效）",
+    "cms": "CMS 只读核对（孤儿记录 / 未登记）",
+    "strm_gap": "strm 缺口巡检（按 MoviePilot 整理记录核对本地）",
+    "season_dup": "重复季目录巡检（只报告，不删除）",
+}
+
+
 def _mask(value: str) -> str:
     if not value:
         return "(空)"
@@ -84,6 +96,32 @@ class IgnoreCfg:
 
 
 @dataclass
+class WebCfg:
+    """网页控制台。
+
+    默认关闭：公开镜像不能默认开一个没有口令的管理界面。
+    开启必须同时满足 enabled=true 且配置了口令（password_hash 或
+    INTAKE_WEB_PASSWORD），否则启动直接失败，不做「空口令放行」。
+    """
+    enabled: bool = False
+    bind: str = "0.0.0.0"
+    port: int = 8080
+    password_hash: str = ""
+    session_hours: int = 12
+    allow_apply: bool = False      # 网页上是否允许触发写操作（刷新元数据）
+    max_login_failures: int = 5
+    lockout_seconds: int = 300
+
+
+@dataclass
+class JobCfg:
+    """一个定时任务：名字 + cron + 开关。"""
+    name: str = "intake"
+    schedule: str = "10 7 * * *"
+    enabled: bool = True
+
+
+@dataclass
 class Config:
     schedule: str = "10 7 * * *"
     library_root: str = "/media"
@@ -101,6 +139,9 @@ class Config:
     cms: CmsCfg = field(default_factory=CmsCfg)
     notify: NotifyCfg = field(default_factory=NotifyCfg)
     ignore: IgnoreCfg = field(default_factory=IgnoreCfg)
+    web: WebCfg = field(default_factory=WebCfg)
+    jobs: list[JobCfg] = field(default_factory=list)
+    raw: dict[str, Any] = field(default_factory=dict)   # 原始 TOML，供网页配置页回写
 
     def roots(self) -> list[str]:
         """实际生效的媒体库根目录列表。"""
@@ -123,7 +164,10 @@ class Config:
             f"emby={'on' if self.emby.enabled else 'off'}"
             f"({self.emby.url or '-'}, token={_mask(self.emby.token)}) "
             f"cms={'on' if self.cms.enabled else 'off'} "
-            f"notify={self.notify.type}"
+            f"notify={self.notify.type} "
+            f"web={'on' if self.web.enabled else 'off'}"
+            f"({self.web.bind}:{self.web.port}, apply={'on' if self.web.allow_apply else 'off'}) "
+            f"jobs={','.join(f'{job.name}@{job.schedule}' for job in self.jobs if job.enabled) or '-'}"
         )
 
 
@@ -244,6 +288,34 @@ def load(path: str | None = None) -> Config:
         titles=_as_list(ignore.get("titles")),
     )
 
+    web = raw.get("web", {}) or {}
+    cfg.web = WebCfg(
+        enabled=_as_bool(_pick(web, "enabled", "INTAKE_WEB_ENABLED", False)),
+        bind=str(_pick(web, "bind", "INTAKE_WEB_BIND", "0.0.0.0")),
+        port=_as_int(_pick(web, "port", "INTAKE_WEB_PORT", 8080), 8080),
+        password_hash=str(_pick(web, "password_hash", "INTAKE_WEB_PASSWORD_HASH", "")),
+        session_hours=_as_int(web.get("session_hours"), 12),
+        allow_apply=_as_bool(_pick(web, "allow_apply", "INTAKE_WEB_ALLOW_APPLY", False)),
+        max_login_failures=_as_int(web.get("max_login_failures"), 5),
+        lockout_seconds=_as_int(web.get("lockout_seconds"), 300),
+    )
+
+    jobs_raw = raw.get("jobs")
+    cfg.jobs = []
+    if isinstance(jobs_raw, list):
+        for entry in jobs_raw:
+            if not isinstance(entry, dict):
+                continue
+            cfg.jobs.append(JobCfg(
+                name=str(entry.get("name") or "").strip(),
+                schedule=str(entry.get("schedule") or cfg.schedule).strip(),
+                enabled=_as_bool(entry.get("enabled", True)),
+            ))
+    if not cfg.jobs:
+        # 兼容 0.2.x：没有 [[jobs]] 时，顶层 schedule 就是一个 intake 任务
+        cfg.jobs = [JobCfg(name="intake", schedule=cfg.schedule, enabled=True)]
+
+    cfg.raw = raw
     validate(cfg, raw=raw)
     return cfg
 
@@ -300,6 +372,35 @@ def validate(cfg: Config, *, raw: dict[str, Any] | None = None) -> None:
         if not Path(root).is_dir():
             problems.append(f"媒体库根目录不存在或未挂载：{root}")
 
+    seen_jobs: set[str] = set()
+    for job in cfg.jobs:
+        if job.name not in JOB_NAMES:
+            problems.append(f"jobs.name 不支持：{job.name!r}（可选：{', '.join(JOB_NAMES)}）")
+        if job.name in seen_jobs:
+            problems.append(f"jobs.name 重复：{job.name}")
+        seen_jobs.add(job.name)
+        try:
+            cron.parse(job.schedule)
+        except cron.CronError as exc:
+            problems.append(f"jobs[{job.name}].schedule 非法：{exc}")
+
+    if cfg.web.enabled:
+        if not cfg.web.password_hash and not os.environ.get("INTAKE_WEB_PASSWORD"):
+            problems.append(
+                "web.enabled=true 但未设置口令：请用 --set-password 生成 password_hash，"
+                "或设置环境变量 INTAKE_WEB_PASSWORD"
+            )
+        if cfg.web.password_hash and not cfg.web.password_hash.startswith("pbkdf2_sha256$"):
+            problems.append("web.password_hash 格式非法，请用 --set-password 重新生成")
+        if not 1 <= cfg.web.port <= 65535:
+            problems.append("web.port 需在 1~65535 之间")
+        if not 1 <= cfg.web.session_hours <= 720:
+            problems.append("web.session_hours 需在 1~720 之间")
+        if cfg.web.max_login_failures < 1:
+            problems.append("web.max_login_failures 至少为 1")
+        if cfg.web.lockout_seconds < 0:
+            problems.append("web.lockout_seconds 不能为负")
+
     if problems:
         raise ConfigError("配置校验失败：\n  - " + "\n  - ".join(problems))
 
@@ -314,3 +415,85 @@ def ignored(cfg: Config, *, key: str, title: str) -> bool:
         if word.lower() in lowered:
             return True
     return False
+
+
+# ---------------------------------------------------------------- 回写配置
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        # JSON 字符串转义与 TOML basic string 兼容，省得自己写转义表
+        import json
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    raise TypeError(f"无法写入 TOML 的类型：{type(value).__name__}")
+
+
+def dump(raw: dict[str, Any]) -> str:
+    """把原始配置字典写回 TOML 文本。
+
+    只处理本项目用到的形态：标量、字符串数组、[table]、[[array of tables]]。
+    未知但合法的键会原样保留，避免网页保存一次就把用户手写的注释外内容吃掉。
+    """
+    scalars: dict[str, Any] = {}
+    tables: dict[str, dict[str, Any]] = {}
+    arrays: dict[str, list[dict[str, Any]]] = {}
+    for key, value in raw.items():
+        if isinstance(value, dict):
+            tables[key] = value
+        elif isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+            arrays[key] = value
+        else:
+            scalars[key] = value
+
+    lines: list[str] = []
+    for key, value in scalars.items():
+        lines.append(f"{key} = {_toml_value(value)}")
+    for name, table in tables.items():
+        lines.append("")
+        lines.append(f"[{name}]")
+        for key, value in table.items():
+            lines.append(f"{key} = {_toml_value(value)}")
+    for name, entries in arrays.items():
+        for entry in entries:
+            lines.append("")
+            lines.append(f"[[{name}]]")
+            for key, value in entry.items():
+                lines.append(f"{key} = {_toml_value(value)}")
+    return "\n".join(lines).strip() + "\n"
+
+
+def save(path: str, raw: dict[str, Any]) -> None:
+    """原子写配置，先备份旧文件。
+
+    配置里有 token，权限固定 600；备份同样 600，且只保留一份。
+    """
+    import shutil
+    import tempfile
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = dump(raw)
+
+    if target.is_file():
+        backup = target.with_suffix(target.suffix + ".bak")
+        try:
+            shutil.copy2(target, backup)
+            os.chmod(backup, 0o600)
+        except OSError:
+            pass
+
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".config_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except OSError:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
