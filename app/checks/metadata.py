@@ -98,9 +98,39 @@ def _problems(item: dict[str, Any]) -> list[str]:
     return found
 
 
+def _find_episode_nfo(path: str) -> Path | None:
+    """分集 nfo 与视频同名，不能用剧级 tvshow.nfo 代替。"""
+    if not path:
+        return None
+    candidate = Path(path).with_suffix(".nfo")
+    return candidate if candidate.is_file() else None
+
+
+def _episode_problems(entry: dict[str, Any]) -> list[str]:
+    """分集级问题：标题占位、简介为空、无剧照。"""
+    problems: list[str] = []
+    name = str(entry.get("Name") or "").strip()
+    index = entry.get("IndexNumber")
+    placeholders = {"", f"第{index}集", f"第 {index} 集", f"Episode {index}",
+                    f"Episode #{index}"}
+    if name in placeholders:
+        problems.append("title_placeholder")
+    if not str(entry.get("Overview") or "").strip():
+        problems.append("overview_empty")
+    tags = entry.get("ImageTags") or {}
+    if not isinstance(tags, dict) or not tags.get("Primary"):
+        problems.append("no_thumb")
+    return problems
+
+
 def check(emby, *, window_days: int, library_root: str | Iterable[str],
-          deadline=None, errors: list[str] | None = None) -> dict[str, Any]:
-    """检查近 window_days 天入库条目的元数据。"""
+          deadline=None, errors: list[str] | None = None,
+          check_episodes: bool = True) -> dict[str, Any]:
+    """检查近 window_days 天入库条目的元数据。
+
+    check_episodes=True 时对剧集下钻到分集：剧级元数据正常但分集标题占位、
+    简介为空、无剧照的情况很常见，只看剧级会漏掉。
+    """
     errors = errors if errors is not None else []
     roots = [library_root] if isinstance(library_root, str) else list(library_root)
     roots = [root.rstrip("/") for root in roots if root]
@@ -109,6 +139,8 @@ def check(emby, *, window_days: int, library_root: str | Iterable[str],
         "checked": 0, "window_days": window_days,
         "refreshable": [], "source_missing": [],
         "no_nfo": 0, "ok": 0,
+        "episodes_checked": 0, "episode_refreshable": 0,
+        "episode_source_missing": 0, "check_episodes": bool(check_episodes),
     }
 
     try:
@@ -137,6 +169,9 @@ def check(emby, *, window_days: int, library_root: str | Iterable[str],
 
         stats["checked"] += 1
         problems = _problems(entry)
+        # 分集问题与剧级问题相互独立：剧级正常不代表分集正常，反之亦然
+        if media_type == "tv" and check_episodes:
+            _check_episodes(emby, entry, stats, deadline, errors)
         if not problems:
             stats["ok"] += 1
             continue
@@ -160,3 +195,51 @@ def check(emby, *, window_days: int, library_root: str | Iterable[str],
             stats["source_missing"].append(record)
 
     return stats
+
+
+def _check_episodes(emby, entry: dict[str, Any], stats: dict[str, Any],
+                    deadline, errors: list[str]) -> None:
+    """对一部剧下钻分集。单剧失败只记一条错误，不影响其他剧。"""
+    series_id = str(entry.get("Id") or "")
+    if not series_id:
+        return
+    if deadline is not None and deadline.expired():
+        return
+    try:
+        episodes = emby.episodes(series_id)
+    except Exception as exc:  # noqa: BLE001 - 单剧失败降级
+        errors.append(
+            f"分集元数据检测跳过：{entry.get('Name') or series_id}"
+            f"（{exc.__class__.__name__}）"
+        )
+        return
+
+    for episode in episodes:
+        stats["episodes_checked"] += 1
+        problems = _episode_problems(episode)
+        if not problems:
+            continue
+        path = str(episode.get("Path") or "")
+        nfo_path = _find_episode_nfo(path)
+        content = _nfo_content(nfo_path)
+        # nfo 里写着「第 N 集」等于没写：占位标题不能算作可刷新内容
+        index = episode.get("IndexNumber")
+        title = str(content["title"] or "").strip()
+        placeholder_titles = {"", f"第{index}集", f"第 {index} 集",
+                              f"Episode {index}", f"Episode #{index}"}
+        has_content = bool(content["plot"]) or (bool(title) and title not in placeholder_titles)
+        record = {
+            "id": str(episode.get("Id") or ""),
+            "name": f"{entry.get('Name') or ''} "
+                    f"S{episode.get('ParentIndexNumber') or 0:02d}"
+                    f"E{episode.get('IndexNumber') or 0:02d}",
+            "type": "episode",
+            "problems": problems,
+            "nfo": str(nfo_path) if nfo_path else "",
+        }
+        if has_content:
+            stats["refreshable"].append(record)
+            stats["episode_refreshable"] += 1
+        else:
+            stats["source_missing"].append(record)
+            stats["episode_source_missing"] += 1

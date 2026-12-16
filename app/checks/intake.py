@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .. import clock
+from ..util import is_success
 
 VIDEO_EXT = {
     ".strm", ".mp4", ".mkv", ".avi", ".ts", ".m2ts", ".mov", ".wmv",
@@ -58,6 +59,8 @@ class IntakeItem:
     detail: str = ""
     source_ids: list[str] = field(default_factory=list)
     cms_seen: bool | None = None
+    # 同一集被多次整理时，被新版本取代的旧目标路径（只报告，不删文件）
+    stale_versions: list[str] = field(default_factory=list)
 
     @property
     def missing_local(self) -> set[tuple[int, int]]:
@@ -94,6 +97,7 @@ class IntakeItem:
             "status": self.status,
             "detail": self.detail,
             "cms_seen": self.cms_seen,
+            "stale_versions": self.stale_versions[:10],
         }
 
 
@@ -222,8 +226,11 @@ def build_items(records: Iterable[dict[str, Any]], *,
         stats.setdefault("out_of_scope", 0)
         stats.setdefault("no_dest", 0)
 
+    # 同一 (目录, 集号) 的最新整理记录，用于识别被取代的旧版本
+    latest: dict[tuple[str, tuple[int, int]], tuple[Any, str]] = {}
+
     for record in records:
-        if str(record.get("status")) not in {"1", "True", "true"}:
+        if not is_success(record.get("status")):
             continue
         if not _in_window(record, since):
             continue
@@ -268,6 +275,24 @@ def build_items(records: Iterable[dict[str, Any]], *,
             if not expected:
                 expected = parse_episode_range(dest)
             item.expected.update(expected)
+            stamp = _parse_time(record.get("date"))
+            for episode in expected:
+                slot = (dest_dir, episode)
+                prev = latest.get(slot)
+                if prev is None:
+                    latest[slot] = (stamp, dest)
+                    continue
+                prev_stamp, prev_dest = prev
+                if prev_dest == dest:
+                    continue
+                # 时间可比较时以新者为准；时间缺失时保守保留先到的，另一条记为旧版本
+                if stamp is not None and prev_stamp is not None and stamp > prev_stamp:
+                    item.stale_versions.append(prev_dest)
+                    latest[slot] = (stamp, dest)
+                    # 新版本胜出：条目展示的文件同步换成最新整理的那份
+                    item.dest_file = dest
+                else:
+                    item.stale_versions.append(dest)
 
     return list(grouped.values())
 

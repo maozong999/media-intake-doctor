@@ -102,13 +102,26 @@ class Snapshot:
         data = load(path)
         items = data.get("items")
         self.items: dict[str, str] = items if isinstance(items, dict) else {}
+        streaks = data.get("streaks")
+        self.streaks: dict[str, int] = {
+            str(k): int(v) for k, v in (streaks or {}).items()
+            if isinstance(v, (int, float))
+        } if isinstance(streaks, dict) else {}
         self.stamp = str(data.get("stamp") or "")
 
     def status_of(self, key: str) -> str | None:
         return self.items.get(key)
 
-    def save(self, items: dict[str, str], stamp: str) -> None:
-        _atomic_write(Path(self.path), {"stamp": stamp, "items": items})
+    def streak_of(self, key: str) -> int:
+        """上轮为止该条目已连续异常多少轮。"""
+        return int(self.streaks.get(key, 0))
+
+    def save(self, items: dict[str, str], stamp: str,
+             streaks: dict[str, int] | None = None) -> None:
+        payload: dict[str, Any] = {"stamp": stamp, "items": items}
+        if streaks is not None:
+            payload["streaks"] = streaks
+        _atomic_write(Path(self.path), payload)
 
 
 def mark_run(state_dir: str, *, ok: bool, stamp: str) -> None:

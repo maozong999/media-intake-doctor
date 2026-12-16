@@ -338,14 +338,22 @@ def config_page(cfg: Config, *, version: str, csrf: str, flash: str = "",
     <div class="muted" style="font-size:12px">容器内路径，需与挂载一致</div>
     {_text("window_days", "体检窗口（天）", cfg.window_days, type_="number", hint="只看最近 N 天的整理记录")}
     {_text("metadata_window_days", "元数据窗口（天）", cfg.metadata_window_days, type_="number")}
+    {_check("metadata_check_episodes", "元数据下钻到分集", cfg.metadata_check_episodes,
+            hint="剧级正常但分集标题占位/无剧照的情况很常见，建议开启")}
+    {_text("refresh_per_day", "单条每日刷新上限", cfg.limits.refresh_per_day, type_="number",
+           hint="同一条记录每天最多刷新几次，防止反复刷同一部剧")}
     {_check("dry_run", "演练模式（不写入）", cfg.dry_run, hint="关闭后仍需 --apply 才会真正刷新")}
     {_text("report_keep_days", "报告保留（天）", cfg.report_keep_days, type_="number")}
+    {_check("trust_proxy", "信任反向代理头", cfg.web.trust_proxy,
+            hint="仅在容器前有可信反代时开启，否则客户端 IP 可被伪造")}
+    {_check("secure_cookie", "Cookie 仅 HTTPS", cfg.web.secure_cookie,
+            hint="启用 HTTPS 后开启，纯 HTTP 访问会登录失败")}
   </div>
 
   <div class="card">
     <h2>MoviePilot</h2>
     {_check("moviepilot_enabled", "启用", cfg.moviepilot.enabled)}
-    {_text("moviepilot_url", "地址", cfg.moviepilot.url, hint="例如 http://192.168.1.10:3000")}
+    {_text("moviepilot_url", "地址", cfg.moviepilot.url, hint="例如 http://moviepilot:3000")}
     {_secret("moviepilot_token", "API Token", bool(cfg.moviepilot.token))}
     {_text("moviepilot_sqlite", "SQLite 兜底路径", cfg.moviepilot.sqlite_path, hint="API 不可用时直读，可留空")}
   </div>

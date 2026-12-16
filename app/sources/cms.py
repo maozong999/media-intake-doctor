@@ -16,7 +16,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .. import clock
 
@@ -45,6 +45,8 @@ class Cms:
         self.table = table
         self.window_days = window_days
         self._resolved: tuple[str, str, str] | None = None
+        # 探测过程中的降级说明（表缺失、列缺失等），由调用方并入报告
+        self.notes: list[str] = []
 
     # ---------- 探测 ----------
 
@@ -118,17 +120,22 @@ class Cms:
                 "time_column": time_col or "(无)", "rows": len(rows)}
 
 
-def check(items: list[Any], cms: Cms, *, library_root: str) -> dict[str, Any]:
+def check(items: list[Any], cms: Cms, *, library_root: str | Iterable[str]) -> dict[str, Any]:
     """核对 CMS 记录与本地文件。
 
     - 给每个体检项打 cms_seen 标记（按 dest 目录前缀匹配）
     - 汇总「CMS 有记录但本地文件不存在」的孤儿记录
+
+    library_root 支持多个根目录：只传第一个根会让第二个库的记录
+    全部被当成「不在范围内」而静默丢弃。
     """
+    roots = [library_root] if isinstance(library_root, str) else list(library_root)
+    roots = [root.rstrip("/") for root in roots if root]
     rows = cms.recent()
     paths: list[str] = []
     for row in rows:
         path = str(row.get("path") or "").strip()
-        if path and (path == library_root or path.startswith(library_root.rstrip("/") + os.sep)):
+        if path and any(path == root or path.startswith(root + os.sep) for root in roots):
             paths.append(path)
 
     for item in items:
@@ -140,7 +147,7 @@ def check(items: list[Any], cms: Cms, *, library_root: str) -> dict[str, Any]:
         path = str(row.get("path") or "").strip()
         if not path:
             continue
-        if not (path == library_root or path.startswith(library_root.rstrip("/") + os.sep)):
+        if not any(path == root or path.startswith(root + os.sep) for root in roots):
             continue
         if not Path(path).exists():
             orphans.append(CmsOrphan(

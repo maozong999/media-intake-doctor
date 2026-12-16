@@ -46,6 +46,7 @@ def _mask(value: str) -> str:
 @dataclass
 class Limits:
     refresh_series_per_run: int = 10
+    refresh_per_day: int = 1        # 同一部剧每天最多刷几次，防止每轮都刷
     retry_max_attempts: int = 3
     total_timeout_minutes: int = 20
     http_timeout_seconds: int = 15
@@ -111,6 +112,10 @@ class WebCfg:
     allow_apply: bool = False      # 网页上是否允许触发写操作（刷新元数据）
     max_login_failures: int = 5
     lockout_seconds: int = 300
+    # 只有确实放在反向代理后面才开：开了才会信任 X-Forwarded-For / X-Forwarded-Proto。
+    # 直连暴露时开启等于把登录限速交给客户端伪造。
+    trust_proxy: bool = False
+    secure_cookie: bool = False    # 走 HTTPS 时置 true，Cookie 加 Secure
 
 
 @dataclass
@@ -128,6 +133,7 @@ class Config:
     library_roots: list[str] = field(default_factory=list)
     window_days: int = 2
     metadata_window_days: int = 7
+    metadata_check_episodes: bool = True   # 元数据检测是否下钻到分集（更准，但请求更多）
     dry_run: bool = True
     state_dir: str = "/config/state"
     report_dir: str = "/config/reports"
@@ -185,11 +191,24 @@ def _as_bool(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _as_int(value: Any, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+def _as_int(value: Any, default: int, field_name: str = "") -> int:
+    """严格整数解析。
+
+    0.3.x 对非法值静默回退默认值，用户把 window_days 写成 "2d" 时
+    程序照常启动、行为却和预期不同，属于最难查的一类问题。
+    这里改为：空值用默认值，非法值直接报错并指出是哪一项。
+    """
+    if value is None:
         return default
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name or '配置项'} 需要整数，收到布尔值 {value!r}")
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{field_name or '配置项'} 需要整数，收到 {value!r}")
 
 
 def _as_list(value: Any) -> list[str]:
@@ -224,26 +243,42 @@ def load(path: str | None = None) -> Config:
     env_roots = os.environ.get("INTAKE_LIBRARY_ROOTS", "").strip()
     if env_roots:
         cfg.library_roots = [part.strip().rstrip("/") for part in env_roots.split(",") if part.strip()]
-    cfg.window_days = _as_int(_pick(raw, "window_days", "INTAKE_WINDOW_DAYS", cfg.window_days), 2)
+    cfg.window_days = _as_int(
+        _pick(raw, "window_days", "INTAKE_WINDOW_DAYS", cfg.window_days), 2, "window_days"
+    )
     cfg.metadata_window_days = _as_int(
-        _pick(raw, "metadata_window_days", "INTAKE_METADATA_WINDOW_DAYS", cfg.metadata_window_days), 7
+        _pick(raw, "metadata_window_days", "INTAKE_METADATA_WINDOW_DAYS", cfg.metadata_window_days),
+        7,
+        "metadata_window_days",
+    )
+    cfg.metadata_check_episodes = _as_bool(
+        _pick(raw, "metadata_check_episodes", "INTAKE_METADATA_CHECK_EPISODES", cfg.metadata_check_episodes)
     )
     cfg.dry_run = _as_bool(_pick(raw, "dry_run", "INTAKE_DRY_RUN", cfg.dry_run))
     cfg.state_dir = str(_pick(raw, "state_dir", "INTAKE_STATE_DIR", cfg.state_dir))
     cfg.report_dir = str(_pick(raw, "report_dir", "INTAKE_REPORT_DIR", cfg.report_dir))
     cfg.log_dir = str(_pick(raw, "log_dir", "INTAKE_LOG_DIR", cfg.log_dir))
     cfg.report_keep_days = _as_int(
-        _pick(raw, "report_keep_days", "INTAKE_REPORT_KEEP_DAYS", cfg.report_keep_days), 30
+        _pick(raw, "report_keep_days", "INTAKE_REPORT_KEEP_DAYS", cfg.report_keep_days),
+        30,
+        "report_keep_days",
     )
 
     limits = raw.get("limits", {}) or {}
     cfg.limits = Limits(
-        refresh_series_per_run=_as_int(limits.get("refresh_series_per_run"), 10),
-        retry_max_attempts=_as_int(limits.get("retry_max_attempts"), 3),
-        total_timeout_minutes=_as_int(limits.get("total_timeout_minutes"), 20),
-        http_timeout_seconds=_as_int(limits.get("http_timeout_seconds"), 15),
-        http_retries=_as_int(limits.get("http_retries"), 2),
-        emby_workers=_as_int(limits.get("emby_workers"), 4),
+        refresh_series_per_run=_as_int(
+            limits.get("refresh_series_per_run"), 10, "limits.refresh_series_per_run"
+        ),
+        refresh_per_day=_as_int(limits.get("refresh_per_day"), 1, "limits.refresh_per_day"),
+        retry_max_attempts=_as_int(limits.get("retry_max_attempts"), 3, "limits.retry_max_attempts"),
+        total_timeout_minutes=_as_int(
+            limits.get("total_timeout_minutes"), 20, "limits.total_timeout_minutes"
+        ),
+        http_timeout_seconds=_as_int(
+            limits.get("http_timeout_seconds"), 15, "limits.http_timeout_seconds"
+        ),
+        http_retries=_as_int(limits.get("http_retries"), 2, "limits.http_retries"),
+        emby_workers=_as_int(limits.get("emby_workers"), 4, "limits.emby_workers"),
     )
 
     mp = raw.get("moviepilot", {}) or {}
@@ -252,8 +287,8 @@ def load(path: str | None = None) -> Config:
         url=str(_pick(mp, "url", "MPL_URL", "")).rstrip("/"),
         token=str(_pick(mp, "token", "MPL_TOKEN", "")),
         sqlite_path=str(_pick(mp, "sqlite_path", "MPL_SQLITE", "")),
-        page_size=_as_int(mp.get("page_size"), 100),
-        max_pages=_as_int(mp.get("max_pages"), 20),
+        page_size=_as_int(mp.get("page_size"), 100, "moviepilot.page_size"),
+        max_pages=_as_int(mp.get("max_pages"), 20, "moviepilot.max_pages"),
     )
 
     emby = raw.get("emby", {}) or {}
@@ -269,7 +304,7 @@ def load(path: str | None = None) -> Config:
         enabled=_as_bool(_pick(cms, "enabled", "CMS_ENABLED", False)),
         sqlite_path=str(_pick(cms, "sqlite_path", "CMS_SQLITE", "")),
         table=str(cms.get("table") or ""),
-        window_days=_as_int(cms.get("window_days"), 7),
+        window_days=_as_int(cms.get("window_days"), 7, "cms.window_days"),
         strict=_as_bool(cms.get("strict", False)),
     )
 
@@ -278,7 +313,7 @@ def load(path: str | None = None) -> Config:
         type=str(_pick(notify, "type", "NOTIFY_TYPE", "none")).lower(),
         key=str(_pick(notify, "key", "NOTIFY_KEY", "")),
         webhook_url=str(_pick(notify, "webhook_url", "NOTIFY_WEBHOOK", "")),
-        max_items=_as_int(notify.get("max_items"), 15),
+        max_items=_as_int(notify.get("max_items"), 15, "notify.max_items"),
         only_changes=_as_bool(notify.get("only_changes", True)),
     )
 
@@ -292,12 +327,14 @@ def load(path: str | None = None) -> Config:
     cfg.web = WebCfg(
         enabled=_as_bool(_pick(web, "enabled", "INTAKE_WEB_ENABLED", False)),
         bind=str(_pick(web, "bind", "INTAKE_WEB_BIND", "0.0.0.0")),
-        port=_as_int(_pick(web, "port", "INTAKE_WEB_PORT", 8080), 8080),
+        port=_as_int(_pick(web, "port", "INTAKE_WEB_PORT", 8080), 8080, "web.port"),
         password_hash=str(_pick(web, "password_hash", "INTAKE_WEB_PASSWORD_HASH", "")),
-        session_hours=_as_int(web.get("session_hours"), 12),
+        session_hours=_as_int(web.get("session_hours"), 12, "web.session_hours"),
         allow_apply=_as_bool(_pick(web, "allow_apply", "INTAKE_WEB_ALLOW_APPLY", False)),
-        max_login_failures=_as_int(web.get("max_login_failures"), 5),
-        lockout_seconds=_as_int(web.get("lockout_seconds"), 300),
+        max_login_failures=_as_int(web.get("max_login_failures"), 5, "web.max_login_failures"),
+        lockout_seconds=_as_int(web.get("lockout_seconds"), 300, "web.lockout_seconds"),
+        trust_proxy=_as_bool(_pick(web, "trust_proxy", "INTAKE_WEB_TRUST_PROXY", False)),
+        secure_cookie=_as_bool(_pick(web, "secure_cookie", "INTAKE_WEB_SECURE_COOKIE", False)),
     )
 
     jobs_raw = raw.get("jobs")
@@ -364,6 +401,30 @@ def validate(cfg: Config, *, raw: dict[str, Any] | None = None) -> None:
         problems.append("limits.refresh_series_per_run 不能为负")
     if not 1 <= cfg.limits.emby_workers <= 16:
         problems.append("limits.emby_workers 需在 1~16 之间")
+    if cfg.limits.refresh_per_day < 1:
+        problems.append("limits.refresh_per_day 至少为 1")
+    if cfg.limits.retry_max_attempts < 1:
+        problems.append("limits.retry_max_attempts 至少为 1")
+    if not 1 <= cfg.limits.http_timeout_seconds <= 300:
+        problems.append("limits.http_timeout_seconds 需在 1~300 之间")
+    if not 0 <= cfg.limits.http_retries <= 5:
+        problems.append("limits.http_retries 需在 0~5 之间")
+
+    # 窗口类参数：0 会让核对范围变成空集，看起来“全部正常”，必须拦住
+    if not 1 <= cfg.window_days <= 90:
+        problems.append("window_days 需在 1~90 之间")
+    if not 1 <= cfg.metadata_window_days <= 365:
+        problems.append("metadata_window_days 需在 1~365 之间")
+    if not 1 <= cfg.report_keep_days <= 3650:
+        problems.append("report_keep_days 需在 1~3650 之间")
+    if cfg.cms.enabled and not 1 <= cfg.cms.window_days <= 365:
+        problems.append("cms.window_days 需在 1~365 之间")
+    if not 1 <= cfg.notify.max_items <= 200:
+        problems.append("notify.max_items 需在 1~200 之间")
+    if not 1 <= cfg.moviepilot.page_size <= 1000:
+        problems.append("moviepilot.page_size 需在 1~1000 之间")
+    if not 1 <= cfg.moviepilot.max_pages <= 500:
+        problems.append("moviepilot.max_pages 需在 1~500 之间")
 
     roots = cfg.roots()
     if not roots:

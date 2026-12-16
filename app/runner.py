@@ -1,17 +1,19 @@
 """单轮体检编排。
 
 顺序：取记录 → 聚合条目 → 扫本地 → 查 Emby → 查 CMS → 失败分类
-→ 元数据检测 → 受控刷新 → 与上轮对比 → 出报告 → 通知 → 落状态。
+→ 元数据检测 → 受控刷新 → 与上轮对比 → 通知 → 出报告 → 落状态。
 
-三条硬约束：
+四条硬约束：
 1. 任何一步失败都不影响其余步骤，错误逐条收集进报告。
 2. Emby 没比对成功时，条目必须显式标 emby_skipped，不能留假绿。
 3. 写操作（刷新）只在 apply=True 且预算允许时执行，且必须 consume 预算。
+4. 通知失败只记录、不改变本轮 ok：体检结论不能被推送通道拖成失败。
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -59,8 +61,19 @@ def _collect_emby(cfg, items, deadline: Deadline, errors: list[str]) -> bool:
     except EmbyError as exc:
         errors.append(f"Emby 任务状态查询失败：{exc}")
         busy = []
+    # 扫描进行中直接跳过会得到「Emby 缺集」的假异常；先等一轮再重查
+    waited = 0.0
+    while busy and waited < 120 and not deadline.expired():
+        time.sleep(15)
+        waited += 15
+        try:
+            busy = emby.busy_tasks()
+        except EmbyError:
+            break
     if busy:
-        intake_check.mark_emby_skipped(items, "Emby 正在扫描/刷新：" + "、".join(busy[:3]))
+        intake_check.mark_emby_skipped(
+            items, "Emby 正在扫描/刷新（已等待 %d 秒）：%s" % (int(waited), "、".join(busy[:3]))
+        )
         return False
 
     try:
@@ -74,17 +87,23 @@ def _collect_emby(cfg, items, deadline: Deadline, errors: list[str]) -> bool:
     need = intake_check.attach_series(items, series, movies)
     episodes: dict[str, list[dict[str, Any]]] = {}
     failed: set[str] = set()
+    lock = threading.Lock()
 
     def fetch(series_id: str) -> None:
         if deadline.expired():
-            errors.append("整轮超时，部分剧集未拉取分集")
-            failed.add(series_id)
+            with lock:
+                errors.append("整轮超时，部分剧集未拉取分集")
+                failed.add(series_id)
             return
         try:
-            episodes[series_id] = emby.episodes(series_id)
+            data = emby.episodes(series_id)
         except EmbyError as exc:
-            errors.append(f"Emby 分集查询失败 {series_id}：{exc}")
-            failed.add(series_id)
+            with lock:
+                errors.append(f"Emby 分集查询失败 {series_id}：{exc}")
+                failed.add(series_id)
+            return
+        with lock:
+            episodes[series_id] = data
 
     # 分集查询是纯读、彼此独立，用少量线程并发，避免几十部剧串行拖满整轮超时
     workers = max(1, min(cfg.limits.emby_workers, len(need) or 1))
@@ -144,7 +163,8 @@ def _apply_refresh(cfg, items, refreshable, budget: Budget,
     return done
 
 
-def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
+def run_once(cfg, *, apply: bool = False, verbose: bool = False,
+             notify_enabled: bool = True) -> RunResult:
     from .config import ignored
 
     result = RunResult()
@@ -168,6 +188,8 @@ def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
             records = mp.history(window_days=cfg.window_days)
         except MoviePilotError as exc:
             errors.append(f"MoviePilot 记录获取失败：{exc}")
+        for note in getattr(mp, "notes", []):
+            errors.append(f"MoviePilot 提示：{note}")
     else:
         errors.append("MoviePilot 未启用，无法核对入库")
 
@@ -177,6 +199,14 @@ def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
     items = [item for item in items if not ignored(cfg, key=item.key, title=item.title)]
     for item in items:
         intake_check.scan_local(item)
+
+    # 路径映射校验：记录不少但一条都没落进媒体库根目录，几乎一定是配置错，
+    # 这种情况必须报错，否则报告会显示「一切正常」
+    if records and not items and scope.get("out_of_scope"):
+        errors.append(
+            f"路径映射可能配置错误：{scope['out_of_scope']} 条整理记录都不在媒体库根目录下"
+            f"（当前根目录：{'、'.join(cfg.roots()) or '未配置'}）"
+        )
 
     if cfg.emby.enabled:
         _collect_emby(cfg, items, deadline, errors)
@@ -188,8 +218,10 @@ def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
         try:
             cms = Cms(cfg.cms.sqlite_path, table=cfg.cms.table,
                       window_days=cfg.cms.window_days)
-            cms_stats = cms_check(items, cms, library_root=cfg.library_root)
+            cms_stats = cms_check(items, cms, library_root=cfg.roots())
             cms_stats["enabled"] = True
+            for note in getattr(cms, "notes", []):
+                errors.append(f"CMS 提示：{note}")
             if cfg.cms.strict and cms_stats.get("orphans", 0):
                 errors.append(
                     f"CMS 孤儿记录 {cms_stats['orphans']} 条（strict 模式计入异常）"
@@ -209,10 +241,12 @@ def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
         meta_stats = metadata_check.check(
             emby, window_days=cfg.metadata_window_days,
             library_root=cfg.roots(), deadline=deadline, errors=errors,
+            check_episodes=cfg.metadata_check_episodes,
         )
 
     budget = Budget(f"{cfg.state_dir}/budget.json",
-                    per_day=1, total=max(1, cfg.limits.retry_max_attempts))
+                    per_day=max(1, cfg.limits.refresh_per_day),
+                    total=max(1, cfg.limits.retry_max_attempts))
     refreshed: list[dict[str, Any]] = []
     if apply:
         refreshed = _apply_refresh(cfg, items, meta_stats.get("refreshable", []),
@@ -239,15 +273,21 @@ def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
         "config": cfg.summary(),
     }
     payload["todo"] = todo.build(payload)
+
+    # 先通知、后写报告：通知结果要能进报告，但通知失败不能改变体检结论
+    notify_info: dict[str, Any] = {"attempted": False, "sent": False, "message": ""}
+    if notify_enabled and notify.should_notify(cfg, payload):
+        notify_info["attempted"] = True
+        sent, message = notify.send(cfg, payload)
+        notify_info["sent"] = bool(sent)
+        notify_info["message"] = "" if sent else str(message)
+    payload["notify"] = notify_info
+
     paths = report.write(cfg.report_dir, payload, keep_days=cfg.report_keep_days)
     paths["todo"] = report.write_todo(cfg.report_dir, payload["todo"])
 
-    if notify.should_notify(cfg, payload):
-        sent, message = notify.send(cfg, payload)
-        if not sent:
-            errors.append(f"通知发送失败：{message}")
-
-    snapshot.save(diff.snapshot_items(items), stamp)
+    snapshot.save(diff.snapshot_items(items), stamp,
+                  diff.snapshot_streaks(items, snapshot))
     mark_run(cfg.state_dir, ok=not errors, stamp=stamp)
 
     result.ok = not errors

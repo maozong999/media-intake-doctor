@@ -184,14 +184,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/jobs/run":
-            ok, message = self.app.run_job(form.get("name", ""))
+            ok, message = self.app.run_job(form.get("name", ""), self._ip())
             self._send(HTTPStatus.OK, pages.jobs_page(
                 self.app.cfg, version=pages_version(), csrf=str(session.get("csrf")),
                 status=self.app.status(), flash=message, flash_ok=ok))
             return
 
         if path == "/jobs/toggle":
-            ok, message = self.app.toggle_job(form.get("name", ""))
+            ok, message = self.app.toggle_job(form.get("name", ""), self._ip())
             self._send(HTTPStatus.OK, pages.jobs_page(
                 self.app.cfg, version=pages_version(), csrf=str(session.get("csrf")),
                 status=self.app.status(), flash=message, flash_ok=ok))

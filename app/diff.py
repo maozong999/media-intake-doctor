@@ -17,6 +17,7 @@ NEUTRAL = {"ok", "emby_skipped"}
 
 
 def compare(items: list[Any], snapshot: Snapshot) -> dict[str, Any]:
+    """对比上轮。persistent 条目带 streak（连续异常轮次），用于升级提醒。"""
     new: list[dict[str, Any]] = []
     recovered: list[dict[str, Any]] = []
     persistent: list[dict[str, Any]] = []
@@ -35,8 +36,10 @@ def compare(items: list[Any], snapshot: Snapshot) -> dict[str, Any]:
         }
         if item.status in ABNORMAL:
             if prev in ABNORMAL:
+                entry["streak"] = snapshot.streak_of(item.key) + 1
                 persistent.append(entry)
             else:
+                entry["streak"] = 1
                 new.append(entry)
         elif item.status == "ok" and prev in ABNORMAL:
             recovered.append(entry)
@@ -57,9 +60,20 @@ def compare(items: list[Any], snapshot: Snapshot) -> dict[str, Any]:
         "new_count": len(new),
         "recovered_count": len(recovered),
         "persistent_count": len(persistent),
+        "long_persistent": [e for e in persistent if e.get("streak", 0) >= 3],
+        "long_persistent_count": len([e for e in persistent if e.get("streak", 0) >= 3]),
         "vanished_count": len(vanished),
     }
 
 
 def snapshot_items(items: list[Any]) -> dict[str, str]:
     return {item.key: item.status for item in items}
+
+
+def snapshot_streaks(items: list[Any], snapshot: Snapshot) -> dict[str, int]:
+    """把本轮连续异常轮次落盘，供下一轮累加。"""
+    streaks: dict[str, int] = {}
+    for item in items:
+        if item.status in ABNORMAL:
+            streaks[item.key] = snapshot.streak_of(item.key) + 1
+    return streaks

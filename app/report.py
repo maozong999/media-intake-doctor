@@ -14,7 +14,7 @@ from typing import Any
 
 from . import clock
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PREFIXES = ("report-", "todo-")
 
 
@@ -151,6 +151,14 @@ def render_markdown(payload: dict[str, Any]) -> str:
             lines.append(f"- 新增：{entry.get('title')}（{entry.get('status')}）")
         for entry in changes.get("recovered", [])[:20]:
             lines.append(f"- 恢复：{entry.get('title')}")
+        long_persistent = changes.get("long_persistent", []) or []
+        if long_persistent:
+            lines.append("")
+            lines.append(f"### 长期未解决（连续 ≥3 轮，{len(long_persistent)} 条）")
+            lines.append("")
+            for entry in long_persistent[:20]:
+                lines.append(f"- {entry.get('title')}（{entry.get('status')}，"
+                             f"连续 {entry.get('streak', 0)} 轮）")
         lines.append("")
     else:
         lines.append("## 与上轮对比")
@@ -176,6 +184,17 @@ def render_markdown(payload: dict[str, Any]) -> str:
             lines.append(f"| … | | | 其余 {len(abnormal) - 50} 条见 JSON | |")
         lines.append("")
 
+    stale = [item for item in payload.get("items", []) if item.get("stale_versions")]
+    if stale:
+        lines.append(f"## 旧版本残留（{len(stale)} 条，仅提示不删除）")
+        lines.append("")
+        lines.append("同一集被多次整理，旧版本 strm 仍在本地。确认新版可播后可手动清理。")
+        lines.append("")
+        for item in stale[:20]:
+            for path in (item.get("stale_versions") or [])[:5]:
+                lines.append(f"- {item.get('title')}：{path}")
+        lines.append("")
+
     failures = [f for f in payload.get("failures", []) if f.get("category") != "skip"]
     if failures:
         lines.append(f"## 整理失败（{len(failures)} 条，已排除幂等跳过）")
@@ -194,6 +213,10 @@ def render_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- 检查近 {meta.get('window_days', 0)} 天入库 {meta.get('checked', 0)} 条")
         lines.append(f"- 可刷新（nfo 有内容但 Emby 未生效）：{len(meta.get('refreshable', []))}")
         lines.append(f"- 源数据缺失（nfo 本身没内容）：{len(meta.get('source_missing', []))}")
+        if meta.get("check_episodes"):
+            lines.append(f"- 分集下钻：检查 {meta.get('episodes_checked', 0)} 集，"
+                         f"可刷新 {meta.get('episode_refreshable', 0)} 集，"
+                         f"源缺失 {meta.get('episode_source_missing', 0)} 集")
         lines.append("")
         for entry in meta.get("refreshable", [])[:20]:
             lines.append(f"- 可刷新：{entry.get('name')}（{', '.join(entry.get('problems', []))}）")

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -35,8 +36,27 @@ def _fake_records(root: Path) -> list[dict[str, Any]]:
     ]
 
 
+class DemoError(RuntimeError):
+    """演示模式无法创建临时目录。"""
+
+
+def _tmpdir() -> tempfile.TemporaryDirectory:
+    """只读 rootfs 下 /tmp 可能不可写，按顺序找第一个可写目录。"""
+    for base in (os.environ.get("TMPDIR"), "/tmp", "/config", "."):
+        if not base:
+            continue
+        try:
+            return tempfile.TemporaryDirectory(prefix="mid-demo-", dir=base)
+        except OSError:
+            continue
+    raise DemoError(
+        "演示模式需要可写临时目录。只读 rootfs 请加 --tmpfs /tmp:size=16m，"
+        "或设置 TMPDIR 指向可写目录。"
+    )
+
+
 def run(report_dir: str | None = None) -> int:
-    with tempfile.TemporaryDirectory(prefix="mid-demo-") as tmp:
+    with _tmpdir() as tmp:
         root = Path(tmp) / "media"
         season = root / "示例剧 (2026)" / "Season 1"
         season.mkdir(parents=True)

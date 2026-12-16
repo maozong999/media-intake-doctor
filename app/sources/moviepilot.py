@@ -76,6 +76,8 @@ class MoviePilot:
         self.max_pages = max(1, max_pages)
         self.timeout = timeout
         self.retries = retries
+        # 数据源降级/截断说明，由调用方并入报告，避免「静默少查」
+        self.notes: list[str] = []
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
@@ -103,6 +105,12 @@ class MoviePilot:
                           if stamp is not None]
                 if stamps and max(stamps) < cutoff:
                     break
+        else:
+            # 翻到 max_pages 仍未结束：说明窗口内记录比上限多，必须显式告知
+            self.notes.append(
+                f"MoviePilot 记录超过翻页上限（{self.max_pages} 页 × {self.page_size} 条），"
+                "本轮只核对了较新部分，可调大 moviepilot.max_pages"
+            )
         return collected
 
     def _sqlite(self) -> list[dict[str, Any]]:
@@ -137,6 +145,7 @@ class MoviePilot:
                 if records:
                     return records
                 errors.append("API 返回空列表")
+                self.notes.append("MoviePilot API 返回空列表，已尝试 sqlite 兜底")
             except Exception as exc:  # noqa: BLE001 - 任何异常都尝试降级
                 errors.append(f"API 失败：{exc.__class__.__name__}")
         else:
@@ -144,7 +153,9 @@ class MoviePilot:
 
         if self.sqlite_path:
             try:
-                return self._sqlite()
+                rows = self._sqlite()
+                self.notes.append("MoviePilot 已降级为直读 sqlite（API 不可用）")
+                return rows
             except MoviePilotError as exc:
                 errors.append(str(exc))
 

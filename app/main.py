@@ -239,7 +239,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.demo:
         from . import demo
-        return demo.run(os.environ.get("INTAKE_REPORT_DIR") or None)
+
+        try:
+            return demo.run(os.environ.get("INTAKE_REPORT_DIR") or None)
+        except demo.DemoError as exc:
+            print(f"演示模式失败：{exc}", file=sys.stderr)
+            return 2
 
     if args.set_password:
         from .web.auth import AuthError, hash_password

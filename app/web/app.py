@@ -6,11 +6,13 @@ HTTP 细节在 server.py，这里只处理「拿到表单之后该做什么」�
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 from pathlib import Path
 from typing import Any
 
+from .. import clock
 from .. import config as config_mod
 from ..config import Config, ConfigError, JOB_NAMES
 from .auth import (AuthError, LoginThrottle, SessionStore, burn_time,
@@ -41,6 +43,29 @@ class WebApp:
         self.throttle = LoginThrottle(cfg.web.max_login_failures, cfg.web.lockout_seconds)
         env_password = os.environ.get("INTAKE_WEB_PASSWORD", "")
         self.password_hash = cfg.web.password_hash or (hash_password(env_password) if env_password else "")
+        self.audit_path = os.path.join(cfg.state_dir, "audit.log")
+
+    # ---------- 审计 ----------
+
+    def audit(self, action: str, target: str, ip: str, ok: bool,
+              message: str = "") -> None:
+        """记录网页侧写操作。只记动作与结果，绝不记录口令、令牌、密钥。"""
+        record = {
+            "time": clock.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "action": action,
+            "target": target[:120],
+            "ip": ip[:64],
+            "ok": bool(ok),
+            "message": str(message)[:200],
+        }
+        try:
+            os.makedirs(os.path.dirname(self.audit_path), exist_ok=True)
+            with open(self.audit_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            os.chmod(self.audit_path, 0o600)
+        except OSError:
+            # 审计写失败不能影响主流程
+            pass
 
     # ---------- 鉴权 ----------
 
@@ -74,8 +99,16 @@ class WebApp:
         raw["library_roots"] = roots
         raw["window_days"] = _int(form.get("window_days"), self.cfg.window_days)
         raw["metadata_window_days"] = _int(form.get("metadata_window_days"), self.cfg.metadata_window_days)
+        raw["metadata_check_episodes"] = "metadata_check_episodes" in form
         raw["dry_run"] = "dry_run" in form
         raw["report_keep_days"] = _int(form.get("report_keep_days"), self.cfg.report_keep_days)
+
+        limits = raw.setdefault("limits", {})
+        limits["refresh_per_day"] = _int(form.get("refresh_per_day"), self.cfg.limits.refresh_per_day)
+
+        web = raw.setdefault("web", {})
+        web["trust_proxy"] = "trust_proxy" in form
+        web["secure_cookie"] = "secure_cookie" in form
 
         mp = raw.setdefault("moviepilot", {})
         mp["enabled"] = "moviepilot_enabled" in form
@@ -175,17 +208,22 @@ class WebApp:
 
     # ---------- 任务 ----------
 
-    def run_job(self, name: str) -> tuple[bool, str]:
+    def run_job(self, name: str, ip: str = "") -> tuple[bool, str]:
         if name not in JOB_NAMES:
+            self.audit("run_job", name, ip, False, "未知任务")
             return False, "未知任务"
         if self.scheduler is None:
+            self.audit("run_job", name, ip, False, "调度器未启动")
             return False, "调度器未启动（可能以 --once 模式运行）"
         # 网页触发默认只读：只有 web.allow_apply 且 dry_run=false 才允许写操作
         apply = bool(self.cfg.web.allow_apply) and not self.cfg.dry_run
-        return self.scheduler.submit(name, apply=apply)
+        ok, message = self.scheduler.submit(name, apply=apply)
+        self.audit("run_job", f"{name} apply={apply}", ip, ok, message)
+        return ok, message
 
-    def toggle_job(self, name: str) -> tuple[bool, str]:
+    def toggle_job(self, name: str, ip: str = "") -> tuple[bool, str]:
         if name not in JOB_NAMES:
+            self.audit("toggle_job", name, ip, False, "未知任务")
             return False, "未知任务"
         raw = copy.deepcopy(self.cfg.raw or {})
         jobs = raw.get("jobs")
@@ -201,6 +239,7 @@ class WebApp:
             return False, "配置里没有该任务"
         raw["jobs"] = jobs
         ok, message = self._commit(raw, "任务开关已保存，重启容器后生效")
+        self.audit("toggle_job", name, ip, ok, message)
         return ok, message
 
     def status(self) -> dict[str, Any]:

@@ -65,7 +65,7 @@ Emby API（/Items 分页按 Path 前缀匹配剧集，读 Episode 季集号）
 ### 先看演示，不配置任何服务
 
 ```bash
-docker run --rm fengshuming/media-intake-doctor:latest --demo
+docker run --rm --tmpfs /tmp:size=16m fengshuming/media-intake-doctor:latest --demo
 ```
 
 `--demo` 用内置假数据在临时目录跑完整核对链路，打印一份真实格式的报告，跑完即删，不连任何服务、不发通知。用来确认镜像能跑、报告长什么样。
@@ -86,7 +86,7 @@ GitHub Container Registry：
 docker pull ghcr.io/maozong999/media-intake-doctor:latest
 ```
 
-标签规则：`latest`、`0.3.0`、`0.3`、`sha-xxxxxxx`。
+标签规则：`latest`、`0.3.1`、`0.3`、`sha-xxxxxxx`。
 
 ### docker compose（推荐）
 
@@ -109,6 +109,7 @@ docker run -d --name intake-doctor \
   --init \
   --user 10001:10001 \
   --read-only \
+  --tmpfs /tmp:size=16m \
   --security-opt no-new-privileges:true \
   --cap-drop ALL \
   -e TZ=Asia/Shanghai \
