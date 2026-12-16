@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.1.1
+
+### 发布
+
+- 新增 `.github/workflows/release.yml`：打 `v*` 标签时自动构建并推送 GHCR
+- 多架构镜像：`linux/amd64`、`linux/arm64`
+- 标签规则：`latest`、`0.1.1`、`0.1`、`sha-xxxxxxx`
+- 构建缓存使用 GitHub Actions cache（`type=gha`）
+- 镜像地址统一为 `ghcr.io/maozong999/media-intake-doctor`
+
 ## 0.1.0
 
 首个可用版本，定位为「只读体检 + 可选受控刷新」。

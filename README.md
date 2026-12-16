@@ -2,12 +2,14 @@
 AIGC:
     Label: "1"
     ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 84146f4a17bbbc720ffa2653ec3b0744_f0f50738f87411f181d1525400cd780f
-    ReservedCode1: K623qtUm7LA+JflmyX3bK/0zAvIgsSyA7gWUqY9iW3Tw8eAye5M4NQoSw4xd1E2981DyimZ57RycRzYJax1aGjFh+uYyafMModOyhdtBIG720RS9lnxSMlMwYVrN1ojVwX2dURAbql6pDWQEOkqZxmnSZqxWAO0Z6ieaN0eqGVcicdEZ1sEhskfbSas=
+    ProduceID: 84146f4a17bbbc720ffa2653ec3b0744_86d3a1fff89711f181d1525400cd780f
+    ReservedCode1: kiOPxIGvKomiSDd8z2BpCbTbim3/tqiwB+X7xiarNYJchd4dwMScTDCQ5p3B9+Ffq1SrHWl96y4Vk0c4/+yD7Hax/ID8/dZvX+VWtfPG+ergvwSas4lYmLXPlw2/MMeWJIlKhDQohWaq4OMNhnjrcTA2iqW72nP2w5YVcprdJnAxafPFuIwWkBK5Td0=
     ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 84146f4a17bbbc720ffa2653ec3b0744_f0f50738f87411f181d1525400cd780f
-    ReservedCode2: K623qtUm7LA+JflmyX3bK/0zAvIgsSyA7gWUqY9iW3Tw8eAye5M4NQoSw4xd1E2981DyimZ57RycRzYJax1aGjFh+uYyafMModOyhdtBIG720RS9lnxSMlMwYVrN1ojVwX2dURAbql6pDWQEOkqZxmnSZqxWAO0Z6ieaN0eqGVcicdEZ1sEhskfbSas=
+    PropagateID: 84146f4a17bbbc720ffa2653ec3b0744_86d3a1fff89711f181d1525400cd780f
+    ReservedCode2: kiOPxIGvKomiSDd8z2BpCbTbim3/tqiwB+X7xiarNYJchd4dwMScTDCQ5p3B9+Ffq1SrHWl96y4Vk0c4/+yD7Hax/ID8/dZvX+VWtfPG+ergvwSas4lYmLXPlw2/MMeWJIlKhDQohWaq4OMNhnjrcTA2iqW72nP2w5YVcprdJnAxafPFuIwWkBK5Td0=
 ---
+
+
 
 # media-intake-doctor
 
@@ -69,6 +71,16 @@ Emby API（/Items 按 Path 前缀匹配剧集，读 Episode 季集号）
 
 ## 快速开始
 
+### 镜像来源
+
+镜像由 GitHub Actions 在打 `v*` 标签时自动构建，推送到 GitHub Container Registry，同时提供 `linux/amd64` 与 `linux/arm64`：
+
+```bash
+docker pull ghcr.io/maozong999/media-intake-doctor:latest
+```
+
+标签规则：`latest`、`0.1.1`、`0.1`、`sha-xxxxxxx`。首次发布后需在 GitHub 仓库的 Packages 页面把该包可见性改为 Public，否则匿名 `docker pull` 会 401。
+
 ### docker compose（推荐）
 
 ```bash
@@ -98,7 +110,7 @@ docker run -d --name intake-doctor \
   -v /path/to/your/library:/media:ro \
   -v $(pwd)/config:/config \
   --tmpfs /tmp:size=16m \
-  maozong999/media-intake-doctor:latest --daemon
+  ghcr.io/maozong999/media-intake-doctor:latest --daemon
 ```
 
 ### 目录权限
@@ -205,4 +217,5 @@ docker exec intake-doctor python -m app.main --once --apply
 ## 许可证
 
 [MIT](LICENSE)
+*（内容由AI生成，仅供参考）*
 *（内容由AI生成，仅供参考）*
