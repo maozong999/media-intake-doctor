@@ -73,13 +73,21 @@ Emby API（/Items 按 Path 前缀匹配剧集，读 Episode 季集号）
 
 ### 镜像来源
 
-镜像由 GitHub Actions 在打 `v*` 标签时自动构建，推送到 GitHub Container Registry，同时提供 `linux/amd64` 与 `linux/arm64`：
+镜像由 GitHub Actions 在打 `v*` 标签时自动构建，同时推送到 Docker Hub 与 GitHub Container Registry，均提供 `linux/amd64` 与 `linux/arm64`。
+
+Docker Hub（推荐，国内拉取更稳）：
+
+```bash
+docker pull fengshuming/media-intake-doctor:latest
+```
+
+GitHub Container Registry：
 
 ```bash
 docker pull ghcr.io/maozong999/media-intake-doctor:latest
 ```
 
-标签规则：`latest`、`0.1.1`、`0.1`、`sha-xxxxxxx`。首次发布后需在 GitHub 仓库的 Packages 页面把该包可见性改为 Public，否则匿名 `docker pull` 会 401。
+标签规则：`latest`、`0.1.1`、`0.1`、`sha-xxxxxxx`。GHCR 首次发布后需在 GitHub 仓库的 Packages 页面把该包可见性改为 Public，否则匿名 `docker pull` 会 401；Docker Hub 仓库为 Public，无需额外设置。
 
 ### docker compose（推荐）
 

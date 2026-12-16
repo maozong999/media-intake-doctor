@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.1.2
+
+### 发布
+
+- 镜像同时推送到 Docker Hub 与 GHCR
+- Docker Hub 镜像：`fengshuming/media-intake-doctor`（Public，国内拉取更稳）
+- GHCR 镜像：`ghcr.io/maozong999/media-intake-doctor`
+- 两处均提供 `linux/amd64`、`linux/arm64`
+- README 镜像来源章节改为 Docker Hub 优先
+
 ## 0.1.1
 
 ### 发布
