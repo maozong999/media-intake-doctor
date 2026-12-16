@@ -1,8 +1,11 @@
 services:
   intake-doctor:
-    image: ghcr.io/maozong999/media-intake-doctor:latest
+    image: fengshuming/media-intake-doctor:latest
     container_name: intake-doctor
     restart: unless-stopped
+    # 让 PID 1 由 tini 接管，SIGTERM 能正确传到 python，避免僵尸进程
+    init: true
+    stop_grace_period: 60s
     user: "10001:10001"
     read_only: true
     security_opt:
@@ -28,5 +31,11 @@ services:
       - ./config:/config
     tmpfs:
       - /tmp:size=16m
+    # 日志轮转，避免长期运行把磁盘写满
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # 常驻调度；只想跑一次可改成 ["--once"]
     command: ["--daemon"]

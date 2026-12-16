@@ -1,16 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: 84146f4a17bbbc720ffa2653ec3b0744_86d3a1fff89711f181d1525400cd780f
-    ReservedCode1: kiOPxIGvKomiSDd8z2BpCbTbim3/tqiwB+X7xiarNYJchd4dwMScTDCQ5p3B9+Ffq1SrHWl96y4Vk0c4/+yD7Hax/ID8/dZvX+VWtfPG+ergvwSas4lYmLXPlw2/MMeWJIlKhDQohWaq4OMNhnjrcTA2iqW72nP2w5YVcprdJnAxafPFuIwWkBK5Td0=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: 84146f4a17bbbc720ffa2653ec3b0744_86d3a1fff89711f181d1525400cd780f
-    ReservedCode2: kiOPxIGvKomiSDd8z2BpCbTbim3/tqiwB+X7xiarNYJchd4dwMScTDCQ5p3B9+Ffq1SrHWl96y4Vk0c4/+yD7Hax/ID8/dZvX+VWtfPG+ergvwSas4lYmLXPlw2/MMeWJIlKhDQohWaq4OMNhnjrcTA2iqW72nP2w5YVcprdJnAxafPFuIwWkBK5Td0=
----
-
-
-
 # media-intake-doctor
 
 媒体入库体检工具。核对 **MoviePilot 整理记录 → 本地 strm → Emby 剧集** 三层是否一致，把「整理说成功了，但 Emby 里看不到」这类问题在第二天早上就暴露出来。
@@ -28,6 +15,7 @@ MoviePilot 的整理记录显示成功，不代表链路真的通了。常见断
 | 目录整体丢失 | dest 目录不存在 | 目录存在性检查 |
 | 元数据没生效 | 有 nfo，Emby 里标题是占位符 | 近 N 天入库条目字段体检 |
 | 失败记录被误判 | overwrite 跳过被算失败 | 按 errmsg 分类，幂等跳过不计失败 |
+| 路径没对上 | 记录不在任何媒体库根下 | 计入 `out_of_scope`，不再静默丢弃 |
 
 ## 三层核对逻辑
 
@@ -35,13 +23,13 @@ MoviePilot 的整理记录显示成功，不代表链路真的通了。常见断
 MoviePilot transferhistory（近 N 天 status=成功）
         │  取 dest 目录绝对路径作为唯一标识
         ▼
-本地文件系统（library_root 下扫 .strm/.mkv/.mp4…）
+本地文件系统（library_roots 下扫 .strm/.mkv/.mp4…）
         │  解析季集号，与记录里的 seasons/episodes 比对
         ▼
-Emby API（/Items 按 Path 前缀匹配剧集，读 Episode 季集号）
+Emby API（/Items 分页按 Path 前缀匹配剧集，读 Episode 季集号）
         │
         ▼
-报告 + 可选通知（仅异常时推送）
+报告 + 待办清单 + 可选通知（仅新增异常与恢复时推送）
 ```
 
 设计上的几个取舍：
@@ -49,6 +37,8 @@ Emby API（/Items 按 Path 前缀匹配剧集，读 Episode 季集号）
 - **用 dest 目录绝对路径做唯一标识**，不用剧名。剧名会因季、年份、别名错配。
 - **解析不出季集号就跳过并标注**，不猜。
 - **本地缺 strm 优先于 Emby 缺集**，因为前者是根因。
+- **电影走 Movie 分支**，不套剧集逻辑，避免把电影误报成「缺集」。
+- **Emby 没比对就显式标 `emby_skipped`**，绝不把「没查」显示成「正常」。
 - **元数据分两类**：nfo 有内容但 Emby 未生效（可刷新）、源数据本身缺失（刷新无效，只报告）。
 
 ## 安全设计
@@ -61,15 +51,24 @@ Emby API（/Items 按 Path 前缀匹配剧集，读 Episode 季集号）
 | 媒体库只读挂载 | compose 示例里 `/media:ro`，容器物理上无法改动媒体文件 |
 | 非 root 运行 | 镜像内 UID/GID 10001，`cap_drop: ALL`，`no-new-privileges` |
 | 根文件系统只读 | compose 里 `read_only: true`，仅 `/config` 与 `/tmp` 可写 |
-| 凭据零残留 | 镜像不含任何配置；凭据走环境变量；日志自动脱敏 |
-| 115 默认关闭 | 目录巡检会显著增加风控风险，需手动开启并限速 |
-| 写操作限额 | 单轮刷新剧集数、列目录数、重试次数都有上限 |
+| 凭据零残留 | 镜像不含任何配置；凭据走环境变量；日志与通知正文自动脱敏 |
+| 不实现 115 巡检 | 目录巡检会显著增加风控风险，配置里写 `p115.enabled=true` 会直接启动失败 |
+| 写操作限额 | 单轮刷新剧集数、单轮总超时、单条提醒次数都有上限 |
 | 任务锁 | 文件锁防止重叠执行，避免并发打爆 Emby |
 | 幂等跳过不计失败 | `overwrite` 阶段的「源文件与目标相同，已跳过」不算异常 |
+| 通知去重 | 只推新增异常与恢复项，持续异常不重复打扰 |
 
-日志脱敏覆盖 `token=`、`api_key=`、`Authorization`、`Bearer`、Server酱 `SCT` 前缀，即使调用方误把凭据拼进日志也不会原样落盘。
+日志脱敏覆盖 `token=`、`api_key=`、`Authorization`、`Bearer`、Server酱 `SCT` 前缀，以及 URL path 里的长密钥片段。
 
 ## 快速开始
+
+### 先看演示，不配置任何服务
+
+```bash
+docker run --rm fengshuming/media-intake-doctor:latest --demo
+```
+
+`--demo` 用内置假数据在临时目录跑完整核对链路，打印一份真实格式的报告，跑完即删，不连任何服务、不发通知。用来确认镜像能跑、报告长什么样。
 
 ### 镜像来源
 
@@ -87,13 +86,14 @@ GitHub Container Registry：
 docker pull ghcr.io/maozong999/media-intake-doctor:latest
 ```
 
-标签规则：`latest`、`0.1.1`、`0.1`、`sha-xxxxxxx`。GHCR 首次发布后需在 GitHub 仓库的 Packages 页面把该包可见性改为 Public，否则匿名 `docker pull` 会 401；Docker Hub 仓库为 Public，无需额外设置。
+标签规则：`latest`、`0.2.0`、`0.2`、`sha-xxxxxxx`。
 
 ### docker compose（推荐）
 
 ```bash
 git clone https://github.com/maozong999/media-intake-doctor.git
 cd media-intake-doctor
+mkdir -p config
 cp config.example.toml config/config.toml
 # 编辑 config/config.toml，或改用环境变量注入凭据
 sudo chown -R 10001:10001 config
@@ -106,6 +106,7 @@ docker compose logs -f
 ```bash
 docker run -d --name intake-doctor \
   --restart unless-stopped \
+  --init \
   --user 10001:10001 \
   --read-only \
   --security-opt no-new-privileges:true \
@@ -118,7 +119,7 @@ docker run -d --name intake-doctor \
   -v /path/to/your/library:/media:ro \
   -v $(pwd)/config:/config \
   --tmpfs /tmp:size=16m \
-  ghcr.io/maozong999/media-intake-doctor:latest --daemon
+  fengshuming/media-intake-doctor:latest --daemon
 ```
 
 ### 目录权限
@@ -138,7 +139,7 @@ sudo chown -R 10001:10001 ./config
 ### 先自检，再跑一轮
 
 ```bash
-# 只检查配置、连通性、目录权限，不写任何数据
+# 只检查配置、cron、目录权限、服务连通性，不写任何数据
 docker exec intake-doctor python -m app.main --check
 
 # 跑一轮（仍是只读）
@@ -146,6 +147,9 @@ docker exec intake-doctor python -m app.main --once
 
 # 确认报告无误后，才允许写操作
 docker exec intake-doctor python -m app.main --once --apply
+
+# 健康检查：最近一次运行是否成功且未过期
+docker exec intake-doctor python -m app.main --health
 ```
 
 ## 配置
@@ -156,13 +160,18 @@ docker exec intake-doctor python -m app.main --once --apply
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
-| `schedule` | `10 7 * * *` | 每天执行时刻，仅支持「分 时 * * *」或「*/N * * * *」 |
+| `schedule` | `10 7 * * *` | 执行时刻，只支持 `M H * * *`、`*/N * * * *`、`M */H * * *` |
 | `library_root` | `/media` | 媒体库根目录，必须与 MoviePilot 的 dest 路径前缀一致 |
+| `library_roots` | `[]` | 多个媒体库根目录；配置后覆盖 `library_root` |
 | `window_days` | `2` | 入库核对窗口 |
 | `metadata_window_days` | `7` | 元数据检测窗口 |
 | `dry_run` | `true` | 只读开关 |
 | `limits.refresh_series_per_run` | `10` | 单轮最多刷新剧集数 |
-| `p115.enabled` | `false` | 115 目录巡检，默认关闭 |
+| `limits.total_timeout_minutes` | `20` | 单轮总超时，到点不再发起新请求 |
+| `limits.emby_workers` | `4` | 拉取 Emby 分集的并发数，1~16 |
+| `cms.strict` | `false` | CMS 孤儿记录是否计入异常 |
+| `notify.only_changes` | `true` | 只推新增异常与恢复项 |
+| `ignore.paths` / `ignore.titles` | `[]` | 长期异常静音 |
 
 ### 环境变量
 
@@ -173,50 +182,47 @@ docker exec intake-doctor python -m app.main --once --apply
 | `INTAKE_DRY_RUN` | `dry_run` |
 | `INTAKE_SCHEDULE` | `schedule` |
 | `INTAKE_LIBRARY_ROOT` | `library_root` |
+| `INTAKE_LIBRARY_ROOTS` | `library_roots`（逗号分隔） |
+| `INTAKE_TZ_OFFSET` | 时区偏移小时数，默认 `8`，支持 `5.5` 这类半小时时区 |
 | `MPL_URL` / `MPL_TOKEN` / `MPL_SQLITE` | `[moviepilot]` |
-| `EMBY_URL` / `EMBY_TOKEN` / `EMBY_USER_ID` | `[emby]` |
+| `EMBY_URL` / `EMBY_TOKEN` | `[emby]` |
 | `CMS_ENABLED` / `CMS_SQLITE` | `[cms]` |
-| `P115_ENABLED` / `P115_COOKIE_FILE` | `[p115]` |
 | `NOTIFY_TYPE` / `NOTIFY_KEY` / `NOTIFY_WEBHOOK` | `[notify]` |
 
 ## 报告
 
-每轮生成 `intake-<时间戳>.json` 与 `.md`，并更新 `latest.json` / `latest.md`，默认保留 30 天。
+每轮生成 `report-<时间戳>.json` 与 `.md`，并更新 `latest.json` / `latest.md`，默认保留 30 天；同时生成 `todo-<时间戳>.md` 人工待办清单。
+
+报告包含：条目统计、与上轮对比（新增 / 恢复 / 持续 / 消失）、入库异常明细、整理失败分类、元数据新鲜度、本轮刷新记录、本轮错误、配置摘要。
 
 ```markdown
-## 一、入库核对
+## 入库异常（1 条）
 
-| 指标 | 数量 |
-| --- | --- |
-| 待核对条目 | 12 |
-| 正常 | 10 |
-| 本地缺 strm | 1 |
-| Emby 缺集 | 1 |
-| 目录不存在 | 0 |
-
-### 异常明细
-
-| 标题 | 状态 | 缺本地 | 缺 Emby | 说明 |
+| 标题 | 类型 | 状态 | 缺集 | 说明 |
 | --- | --- | --- | --- | --- |
-| 某剧 | missing_strm | S01E04 | S01E03, S01E04 | 本地缺 1 集 |
+| 示例剧 | 剧集 | missing_strm | S01E03 | 本地缺 1 集 |
 ```
 
-通知只在有异常、有自动修复、或有待人工处理时发送；全绿不打扰。
+通知只在有新增异常、恢复项、或本轮错误时发送；全绿不打扰。
 
 ## 实现说明
 
 - **零第三方依赖**：只用 Python 3.12 标准库，镜像约 50MB，不含 pip 包、不含 tzdata。
-- **时间固定 UTC+8**：由 `app/clock.py` 计算，不依赖容器系统时区，跨环境行为一致。
-- **HTTP 客户端自实现**：统一超时、GET 有限重试、POST 不自动重试，异常信息不泄露查询串。
-- **状态文件原子写**：`os.replace` + 固定权限，避免断电产生半截 JSON。
+- **时区可配**：默认 UTC+8，由 `app/clock.py` 计算，不依赖容器系统时区；海外用户可设 `INTAKE_TZ_OFFSET`。
+- **HTTP 客户端自实现**：统一超时、GET 有限重试、POST 不自动重试，异常信息不泄露查询串与 path 密钥。
+- **Emby 分页拉取**：`/Items` 按 `StartIndex/Limit` 分页，大库不会一次拉全量超时；只对匹配到的剧拉分集，并按 `emby_workers` 并发。
+- **MoviePilot 翻页提前收敛**：记录按时间倒序，翻到早于窗口的页就停，不会为了 2 天窗口翻 20 页。
+- **状态文件原子写**：`os.replace` + 600 权限，避免断电产生半截 JSON。
+- **健康检查看业务**：`--health` 判断最近一次运行是否成功且未超过 2 个调度周期，调度卡死会变 unhealthy。
 
 ## 已知限制
 
 - **MoviePilot 版本兼容**：优先走 `/api/v1/history/transfer`，失败时降级只读 sqlite。两者结构都可能随版本变化，遇到不兼容请提 issue 并附版本号。
 - **Emby 匹配依赖 Path 前缀**：如果 Emby 库路径与 MoviePilot dest 路径不一致（例如容器内挂载点不同），会全部判为「Emby 未收录」。请确保两边路径一致。
-- **不自动补建 strm**：v0.1 只报告，不调用 cloud-media-sync 补建。补建涉及跨容器调用，放在后续版本。
-- **不自动重试失败记录**：只做分类和预算统计，重试需人工确认后开启。
-- **115 巡检默认关闭**：开启后按 `interval_seconds` 串行限速，仍可能触发风控，风险自负。
+- **不自动补建 strm**：只报告，不调用 cloud-media-sync 补建。补建涉及跨容器调用，放在后续版本。
+- **不自动重试失败记录**：MoviePilot 没有通用的单条重试接口，本工具只做分类与待办收敛，不假装能重试。
+- **不支持 115 目录巡检**：会显著增加风控风险，镜像内不实现，请在宿主机侧处理。
+- **cron 只支持三种写法**：其他写法启动即报错，不做模糊解析。
 
 ## 免责声明
 
@@ -225,5 +231,3 @@ docker exec intake-doctor python -m app.main --once --apply
 ## 许可证
 
 [MIT](LICENSE)
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*

@@ -1,19 +1,23 @@
-"""入库体检核心：MoviePilot 成功记录 → 本地 strm → Emby Episode 三层核对。
+"""入库体检核心：MoviePilot 成功记录 → 本地文件 → Emby 条目 三层核对。
 
-判定口径（与任务说明 v2 一致）：
-- 以 MoviePilot 成功记录的 dest 目录绝对路径作为唯一标识，不用剧名。
-- 期望集号优先取记录里的 seasons/episodes 字段，取不到再解析 dest 文件名。
-- 本地只看 .strm（视频本体不下载、不移动）。
-- Emby 只看 Episode 的 ParentIndexNumber/IndexNumber，不看文件名。
+判定口径：
+- 以 MoviePilot 成功记录的 dest 绝对路径作为唯一标识，不用剧名。
+- 剧集：期望集号优先取记录里的 seasons/episodes，取不到再解析 dest 文件名。
+- 电影：只看 dest 文件是否存在、Emby 是否有对应 Movie，不解析季集号。
+- 本地只看视频文件（.strm 优先），视频本体不下载、不移动。
+- Emby 剧集只看 ParentIndexNumber/IndexNumber，电影只看 Path，不看文件名。
+- 解析不出季集号就标 no_episode_parsed 跳过，不猜。
 """
 from __future__ import annotations
 
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
+
+from .. import clock
 
 VIDEO_EXT = {
     ".strm", ".mp4", ".mkv", ".avi", ".ts", ".m2ts", ".mov", ".wmv",
@@ -31,14 +35,8 @@ _SEASON_ONLY = re.compile(r"[Ss](\d{1,2})(?![0-9])")
 _EPISODE_ONLY = re.compile(r"[Ee][Pp]?[\s._-]?(\d{1,4})(?![0-9])")
 _MULTI_EP = re.compile(r"[Ee][Pp]?(\d{1,4})\s*[-~]\s*[EeEe]?[Pp]?(\d{1,4})")
 
-
-@dataclass
-class EpisodeRef:
-    season: int
-    episode: int
-
-    def __str__(self) -> str:
-        return f"S{self.season:02d}E{self.episode:02d}"
+# 目录不可用 / 无法判定时，缺集没有意义
+_BROKEN = {"dir_missing", "local_unreadable", "no_episode_parsed", "missing_file"}
 
 
 @dataclass
@@ -48,27 +46,34 @@ class IntakeItem:
     year: str = ""
     media_type: str = "tv"
     dest_dir: str = ""
+    dest_file: str = ""
     expected: set[tuple[int, int]] = field(default_factory=set)
     local: set[tuple[int, int]] = field(default_factory=set)
     emby: set[tuple[int, int]] = field(default_factory=set)
+    local_files: list[str] = field(default_factory=list)
+    emby_item_id: str = ""
     emby_series_id: str = ""
     emby_series_name: str = ""
     status: str = "ok"
     detail: str = ""
     source_ids: list[str] = field(default_factory=list)
+    cms_seen: bool | None = None
 
     @property
     def missing_local(self) -> set[tuple[int, int]]:
-        # 目录本身不可用时，缺集没有意义，避免报告误导
-        if self.status in {"dir_missing", "local_unreadable", "no_episode_parsed"}:
+        if self.status in _BROKEN:
             return set()
         return self.expected - self.local
 
     @property
     def missing_emby(self) -> set[tuple[int, int]]:
-        if self.status in {"dir_missing", "local_unreadable", "no_episode_parsed"}:
+        if self.status in _BROKEN:
             return set()
         return self.expected - self.emby
+
+    @property
+    def abnormal(self) -> bool:
+        return self.status != "ok"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,14 +82,18 @@ class IntakeItem:
             "year": self.year,
             "media_type": self.media_type,
             "dest_dir": self.dest_dir,
+            "dest_file": self.dest_file,
             "expected": sorted(f"S{s:02d}E{e:02d}" for s, e in self.expected),
             "local": sorted(f"S{s:02d}E{e:02d}" for s, e in self.local),
             "emby": sorted(f"S{s:02d}E{e:02d}" for s, e in self.emby),
             "missing_local": sorted(f"S{s:02d}E{e:02d}" for s, e in self.missing_local),
             "missing_emby": sorted(f"S{s:02d}E{e:02d}" for s, e in self.missing_emby),
+            "local_files": self.local_files[:20],
+            "emby_item_id": self.emby_item_id,
             "emby_series_id": self.emby_series_id,
             "status": self.status,
             "detail": self.detail,
+            "cms_seen": self.cms_seen,
         }
 
 
@@ -148,29 +157,70 @@ def parse_mpl_fields(record: dict[str, Any]) -> list[tuple[int, int]]:
     return sorted(set(result))
 
 
-# ---------------- 采集 ----------------
+# ---------------- 路径与时间 ----------------
+
+def under(path: str, root: str) -> bool:
+    """安全的前缀判断：/media2 不算在 /media 下。"""
+    if not path or not root:
+        return False
+    path = path.rstrip("/")
+    root = root.rstrip("/")
+    return path == root or path.startswith(root + os.sep)
+
+
+def _parse_time(raw: Any) -> datetime | None:
+    """把 MoviePilot 的时间字段解析成 UTC+8 的 naive datetime。
+
+    MoviePilot 的 date 是本地时间（无时区），旧实现按 UTC 解释，
+    导致窗口整体偏移 8 小时，凌晨整理的记录会被漏掉。
+    """
+    if not raw:
+        return None
+    text = str(raw).strip().replace("Z", "+00:00")
+    parsed: datetime | None = None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    if parsed.tzinfo is not None:
+        # 带时区的统一换算到本工具时区，再去掉 tzinfo，与 clock.now() 同基准
+        parsed = clock.to_local(parsed)
+    return parsed
+
 
 def _in_window(record: dict[str, Any], since: datetime) -> bool:
-    raw = record.get("date") or record.get("updated_at") or ""
-    if not raw:
+    parsed = _parse_time(record.get("date") or record.get("updated_at"))
+    if parsed is None:
         return True  # 无时间字段时不做窗口过滤，交给上层限制条数
-    text = str(raw).replace("Z", "+00:00")
-    for fmt in (None, "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            parsed = datetime.fromisoformat(text) if fmt is None else datetime.strptime(text, fmt)
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed >= since
-        except ValueError:
-            continue
-    return True
+    return parsed >= since
 
 
-def build_items(records: Iterable[dict[str, Any]], *, library_root: str,
-                window_days: int) -> list[IntakeItem]:
-    """把成功记录聚合成待核对条目，按 dest 目录分组。"""
-    since = datetime.now(timezone.utc) - timedelta(days=window_days)
+# ---------------- 采集 ----------------
+
+def build_items(records: Iterable[dict[str, Any]], *,
+                library_root: str | Iterable[str],
+                window_days: int,
+                stats: dict[str, Any] | None = None) -> list[IntakeItem]:
+    """把成功记录聚合成待核对条目，按 dest 目录分组。
+
+    library_root 支持多个根目录（例如 /media/movies 与 /media2/tv）。
+    不在任何根目录下的记录不再静默丢弃，而是计入 stats["out_of_scope"]，
+    否则「路径没对上」会被误读成「一切正常」。
+    """
+    roots = [library_root] if isinstance(library_root, str) else list(library_root)
+    roots = [r.rstrip("/") for r in roots if r]
+    since = clock.now() - timedelta(days=window_days)
     grouped: dict[str, IntakeItem] = {}
+    if stats is not None:
+        stats.setdefault("out_of_scope", 0)
+        stats.setdefault("no_dest", 0)
 
     for record in records:
         if str(record.get("status")) not in {"1", "True", "true"}:
@@ -180,9 +230,22 @@ def build_items(records: Iterable[dict[str, Any]], *, library_root: str,
 
         dest = str(record.get("dest") or "").strip()
         if not dest:
+            if stats is not None:
+                stats["no_dest"] += 1
             continue
-        dest_dir = os.path.dirname(dest) if os.path.splitext(dest)[1] else dest
-        if not dest_dir.startswith(library_root):
+
+        media_type = "movie" if str(record.get("type") or "").lower() == "movie" else "tv"
+        has_ext = bool(os.path.splitext(dest)[1])
+        if media_type == "movie":
+            dest_file = dest
+            dest_dir = os.path.dirname(dest) or dest
+        else:
+            dest_dir = os.path.dirname(dest) if has_ext else dest
+            dest_file = dest if has_ext else ""
+
+        if not any(under(dest_dir, root) for root in roots):
+            if stats is not None:
+                stats["out_of_scope"] += 1
             continue
 
         item = grouped.get(dest_dir)
@@ -191,42 +254,70 @@ def build_items(records: Iterable[dict[str, Any]], *, library_root: str,
                 key=dest_dir,
                 title=str(record.get("title") or ""),
                 year=str(record.get("year") or ""),
-                media_type="movie" if str(record.get("type") or "").lower() == "movie" else "tv",
+                media_type=media_type,
                 dest_dir=dest_dir,
+                dest_file=dest_file,
             )
             grouped[dest_dir] = item
+        elif not item.dest_file and dest_file:
+            item.dest_file = dest_file
 
         item.source_ids.append(str(record.get("id") or ""))
-        expected = parse_mpl_fields(record)
-        if not expected:
-            expected = parse_episode_range(dest)
-        item.expected.update(expected)
+        if media_type == "tv":
+            expected = parse_mpl_fields(record)
+            if not expected:
+                expected = parse_episode_range(dest)
+            item.expected.update(expected)
 
     return list(grouped.values())
 
 
+def _video_files(path: Path, *, depth: int = 0) -> list[Path]:
+    """列出目录下的视频文件，depth 控制向下递归层数。"""
+    found: list[Path] = []
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        raise
+    for entry in entries:
+        try:
+            if entry.is_file() and entry.suffix.lower() in VIDEO_EXT:
+                found.append(entry)
+            elif depth > 0 and entry.is_dir():
+                found.extend(_video_files(entry, depth=depth - 1))
+        except OSError:
+            continue
+    return found
+
+
 def scan_local(item: IntakeItem) -> None:
-    """扫描本地目录的 .strm，只读。"""
+    """扫描本地文件，只读。剧集递归一层，兼容 dest 指向剧根目录的情况。"""
     path = Path(item.dest_dir)
     if not path.is_dir():
         item.status = "dir_missing"
         item.detail = "目标目录不存在"
         return
 
-    found: set[tuple[int, int]] = set()
     try:
-        for entry in path.iterdir():
-            if not entry.is_file():
-                continue
-            if entry.suffix.lower() not in VIDEO_EXT:
-                continue
-            found.update(parse_episode_range(entry.name))
+        files = _video_files(path, depth=0 if item.media_type == "movie" else 1)
     except OSError as exc:
         item.status = "local_unreadable"
         item.detail = f"目录读取失败：{exc.__class__.__name__}"
         return
 
+    item.local_files = [str(f) for f in files]
+
+    if item.media_type == "movie":
+        if not files:
+            item.status = "missing_file"
+            item.detail = "目录内无视频文件"
+        return
+
+    found: set[tuple[int, int]] = set()
+    for file in files:
+        found.update(parse_episode_range(file.name))
     item.local = found
+
     if not item.expected:
         item.status = "no_episode_parsed"
         item.detail = "无法解析季集号，跳过核对"
@@ -235,19 +326,85 @@ def scan_local(item: IntakeItem) -> None:
         item.detail = f"本地缺 {len(item.missing_local)} 集"
 
 
-def match_emby(items: list[IntakeItem], series: list[dict[str, Any]],
-               episodes_by_series: dict[str, list[dict[str, Any]]]) -> None:
-    """按 Path 前缀把 Emby 剧集挂到条目上，再比对集号。"""
-    series_by_path: list[tuple[str, dict[str, Any]]] = []
-    for entry in series:
-        path = str(entry.get("Path") or "").rstrip("/")
-        if path:
-            series_by_path.append((path, entry))
-    series_by_path.sort(key=lambda pair: len(pair[0]), reverse=True)
+def mark_emby_skipped(items: list[IntakeItem], reason: str) -> None:
+    """Emby 本轮没比对时，必须显式标注。
 
+    旧实现直接跳过比对，条目状态停留在本地扫描结果，报告里
+    「Emby 缺集 0」是假绿，比不报更危险。
+    """
     for item in items:
-        if item.status in {"dir_missing", "local_unreadable", "no_episode_parsed"}:
+        if item.status in _BROKEN:
             continue
+        item.status = "emby_skipped"
+        item.detail = reason
+
+
+def summarize(items: list[IntakeItem]) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item.status] = counts.get(item.status, 0) + 1
+
+    # 只统计「当前状态就是缺 strm / 缺 Emby」的条目，避免同一集被两边重复计数
+    missing_strm = sum(len(item.missing_local) for item in items
+                       if item.status == "missing_strm")
+    missing_emby = sum(len(item.missing_emby) for item in items
+                       if item.status == "missing_emby")
+    ok = sum(1 for item in items if item.status == "ok")
+
+    return {
+        "total": len(items),
+        "ok": ok,
+        "tv": sum(1 for item in items if item.media_type == "tv"),
+        "movie": sum(1 for item in items if item.media_type == "movie"),
+        "missing_strm": missing_strm,
+        "missing_emby": missing_emby,
+        "missing_file": counts.get("missing_file", 0),
+        "dir_missing": counts.get("dir_missing", 0),
+        "local_unreadable": counts.get("local_unreadable", 0),
+        "no_episode_parsed": counts.get("no_episode_parsed", 0),
+        "emby_skipped": counts.get("emby_skipped", 0),
+        "cms_missing": sum(1 for item in items if item.cms_seen is False),
+        "by_status": counts,
+    }
+
+def attach_series(items: list[IntakeItem], series: list[dict[str, Any]],
+                  movies: list[dict[str, Any]] | None = None) -> list[str]:
+    """只挂 Series / Movie，返回需要拉取分集的 series id。
+
+    拆成两步是为了避免对全库每个剧集都请求一次分集列表：
+    先按 Path 前缀匹配出真正相关的剧，再只拉这些剧的分集。
+    """
+    series_by_path = sorted(
+        ((str(entry.get("Path") or "").rstrip("/"), entry) for entry in series
+         if entry.get("Path")),
+        key=lambda pair: len(pair[0]), reverse=True,
+    )
+    movie_by_path: dict[str, dict[str, Any]] = {}
+    movie_by_dir: dict[str, dict[str, Any]] = {}
+    for entry in movies or []:
+        path = str(entry.get("Path") or "").rstrip("/")
+        if not path:
+            continue
+        movie_by_path[path] = entry
+        movie_by_dir.setdefault(os.path.dirname(path), entry)
+
+    need: list[str] = []
+    for item in items:
+        if item.status in _BROKEN:
+            continue
+        if item.media_type == "movie":
+            matched = movie_by_path.get(item.dest_file.rstrip("/")) \
+                or movie_by_dir.get(item.dest_dir.rstrip("/"))
+            if matched is None:
+                item.status = "missing_emby"
+                item.detail = "Emby 未收录该电影"
+                continue
+            item.emby_item_id = str(matched.get("Id") or "")
+            item.emby_series_name = str(matched.get("Name") or "")
+            item.status = "ok"
+            item.detail = ""
+            continue
+
         matched = None
         for path, entry in series_by_path:
             if item.dest_dir == path or item.dest_dir.startswith(path + "/"):
@@ -257,9 +414,21 @@ def match_emby(items: list[IntakeItem], series: list[dict[str, Any]],
             item.status = "missing_emby"
             item.detail = "Emby 未收录该剧"
             continue
-
         item.emby_series_id = str(matched.get("Id") or "")
+        item.emby_item_id = item.emby_series_id
         item.emby_series_name = str(matched.get("Name") or "")
+        need.append(item.emby_series_id)
+    return sorted(set(need))
+
+
+def attach_episodes(items: list[IntakeItem],
+                    episodes_by_series: dict[str, list[dict[str, Any]]]) -> None:
+    """把分集挂到条目上并给出最终状态。"""
+    for item in items:
+        if item.media_type != "tv" or not item.emby_series_id:
+            continue
+        if item.status in _BROKEN:
+            continue
         found: set[tuple[int, int]] = set()
         for episode in episodes_by_series.get(item.emby_series_id, []):
             season = episode.get("ParentIndexNumber")
@@ -269,7 +438,6 @@ def match_emby(items: list[IntakeItem], series: list[dict[str, Any]],
         item.emby = found
 
         if item.missing_local:
-            # 本地缺是根因，优先于 Emby 缺集
             item.status = "missing_strm"
             item.detail = f"本地缺 {len(item.missing_local)} 集"
         elif item.missing_emby:
@@ -278,29 +446,3 @@ def match_emby(items: list[IntakeItem], series: list[dict[str, Any]],
         else:
             item.status = "ok"
             item.detail = ""
-
-
-def summarize(items: list[IntakeItem]) -> dict[str, Any]:
-    counts: dict[str, int] = {}
-    for item in items:
-        counts[item.status] = counts.get(item.status, 0) + 1
-
-    # 缺本地 / 缺 Emby 独立计数：同一条目可能两者都缺
-    missing_strm = sum(1 for item in items if item.missing_local)
-    missing_emby = sum(1 for item in items if item.missing_emby)
-    broken = {"dir_missing", "local_unreadable", "no_episode_parsed"}
-    ok = sum(
-        1 for item in items
-        if item.status not in broken and not item.missing_local and not item.missing_emby
-    )
-
-    return {
-        "total": len(items),
-        "ok": ok,
-        "missing_strm": missing_strm,
-        "missing_emby": missing_emby,
-        "dir_missing": counts.get("dir_missing", 0),
-        "local_unreadable": counts.get("local_unreadable", 0),
-        "no_episode_parsed": counts.get("no_episode_parsed", 0),
-        "by_status": counts,
-    }

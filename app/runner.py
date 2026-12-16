@@ -1,54 +1,162 @@
-"""单次体检编排。
+"""单轮体检编排。
 
-顺序：取基准 → 查本地 → 查 Emby → 分级处理 → 失败分类 → 元数据检测 → 出报告。
-所有写操作都受 dry_run 与限额双重约束。
+顺序：取记录 → 聚合条目 → 扫本地 → 查 Emby → 查 CMS → 失败分类
+→ 元数据检测 → 受控刷新 → 与上轮对比 → 出报告 → 通知 → 落状态。
+
+三条硬约束：
+1. 任何一步失败都不影响其余步骤，错误逐条收集进报告。
+2. Emby 没比对成功时，条目必须显式标 emby_skipped，不能留假绿。
+3. 写操作（刷新）只在 apply=True 且预算允许时执行，且必须 consume 预算。
 """
 from __future__ import annotations
 
-import logging
+from concurrent.futures import ThreadPoolExecutor
+
 import time
-from datetime import datetime
+from dataclasses import dataclass, field
 from typing import Any
 
-from . import clock
-from . import report as report_mod
-from .checks import intake as intake_mod
-from .checks import metadata as metadata_mod
-from .checks import retry as retry_mod
-from .config import Config
-from .notify import build as build_notifier
+from . import clock, diff, notify, report, todo
+from .checks import intake as intake_check
+from .checks import metadata as metadata_check
+from .checks import retry as retry_check
+from .sources.cms import Cms, CmsError
+from .sources.cms import check as cms_check
 from .sources.emby import Emby, EmbyError
 from .sources.moviepilot import MoviePilot, MoviePilotError
-from .state import Budget
+from .state import Budget, Snapshot, mark_run
 
 
-def run(cfg: Config, logger: logging.Logger) -> dict[str, Any]:
-    started = time.time()
-    now = clock.now()
-    actions: list[str] = []
-    errors: list[str] = []
+class Deadline:
+    """整轮超时。到点后不再发起新的网络请求，已拿到的数据照常出报告。"""
 
-    report: dict[str, Any] = {
-        "meta": {
-            "date": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "stamp": now.strftime("%Y%m%d-%H%M%S"),
-            "dry_run": cfg.dry_run,
-            "window_days": cfg.window_days,
-            "metadata_window_days": cfg.metadata_window_days,
-            "library_root": cfg.library_root,
-        },
-        "intake": {},
-        "items": [],
-        "metadata": {},
-        "retry": {},
-        "actions": actions,
-        "errors": errors,
-    }
+    def __init__(self, minutes: int):
+        self.minutes = minutes
+        self.end = time.monotonic() + max(1, minutes) * 60
 
-    # ---------- 1. 取基准 ----------
+    def expired(self) -> bool:
+        return time.monotonic() >= self.end
+
+    def remaining(self) -> float:
+        return max(0.0, self.end - time.monotonic())
+
+
+@dataclass
+class RunResult:
+    ok: bool = True
+    report: dict[str, Any] = field(default_factory=dict)
+    paths: dict[str, str] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+
+def _collect_emby(cfg, items, deadline: Deadline, errors: list[str]) -> bool:
+    """查 Emby 并挂到条目上。返回是否完成比对。"""
+    emby = Emby(cfg.emby.url, cfg.emby.token,
+                timeout=cfg.limits.http_timeout_seconds,
+                retries=cfg.limits.http_retries)
+    try:
+        busy = emby.busy_tasks()
+    except EmbyError as exc:
+        errors.append(f"Emby 任务状态查询失败：{exc}")
+        busy = []
+    if busy:
+        intake_check.mark_emby_skipped(items, "Emby 正在扫描/刷新：" + "、".join(busy[:3]))
+        return False
+
+    try:
+        series = emby.series()
+        movies = emby.movies()
+    except EmbyError as exc:
+        errors.append(f"Emby 列表查询失败：{exc}")
+        intake_check.mark_emby_skipped(items, "Emby 列表查询失败")
+        return False
+
+    need = intake_check.attach_series(items, series, movies)
+    episodes: dict[str, list[dict[str, Any]]] = {}
+    failed: set[str] = set()
+
+    def fetch(series_id: str) -> None:
+        if deadline.expired():
+            errors.append("整轮超时，部分剧集未拉取分集")
+            failed.add(series_id)
+            return
+        try:
+            episodes[series_id] = emby.episodes(series_id)
+        except EmbyError as exc:
+            errors.append(f"Emby 分集查询失败 {series_id}：{exc}")
+            failed.add(series_id)
+
+    # 分集查询是纯读、彼此独立，用少量线程并发，避免几十部剧串行拖满整轮超时
+    workers = max(1, min(cfg.limits.emby_workers, len(need) or 1))
+    if workers == 1:
+        for series_id in need:
+            fetch(series_id)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(fetch, need))
+
+    intake_check.attach_episodes(items, episodes)
+    for item in items:
+        if item.emby_series_id and item.emby_series_id in failed:
+            item.status = "emby_skipped"
+            item.detail = "分集查询失败，本轮未比对"
+    return True
+
+
+def _apply_refresh(cfg, items, refreshable, budget: Budget,
+                   deadline: Deadline, errors: list[str]) -> list[dict[str, Any]]:
+    """受控刷新：只刷「Emby 缺集」的剧和「nfo 有内容但没生效」的条目。
+
+    每刷一条都 consume 预算，避免同一部剧每轮都被刷、把 Emby 打满。
+    """
+    emby = Emby(cfg.emby.url, cfg.emby.token,
+                timeout=cfg.limits.http_timeout_seconds,
+                retries=cfg.limits.http_retries)
+    done: list[dict[str, Any]] = []
+
+    targets: list[tuple[str, str, bool]] = []
+    for item in items:
+        if item.status == "missing_emby" and item.emby_series_id:
+            targets.append((item.emby_series_id, item.title or item.key, True))
+    for entry in refreshable:
+        item_id = str(entry.get("id") or "")
+        if item_id:
+            targets.append((item_id, str(entry.get("name") or item_id), False))
+
+    seen: set[str] = set()
+    for item_id, name, recursive in targets:
+        if item_id in seen:
+            continue
+        if len(done) >= cfg.limits.refresh_series_per_run:
+            errors.append(f"刷新预算用尽（{cfg.limits.refresh_series_per_run} 条/轮）")
+            break
+        if deadline.expired():
+            errors.append("整轮超时，剩余刷新未执行")
+            break
+        if not budget.allowed(item_id):
+            continue
+        seen.add(item_id)
+        status, ok = emby.refresh(item_id, recursive=recursive)
+        budget.consume(item_id)
+        done.append({"id": item_id, "name": name, "status": status, "ok": ok})
+        if not ok:
+            errors.append(f"刷新失败 {name}：HTTP {status}")
+    return done
+
+
+def run_once(cfg, *, apply: bool = False, verbose: bool = False) -> RunResult:
+    from .config import ignored
+
+    result = RunResult()
+    errors = result.errors
+    deadline = Deadline(cfg.limits.total_timeout_minutes)
+    started = time.monotonic()
+    stamp = clock.now().strftime("%Y-%m-%d %H:%M:%S")
+    apply = bool(apply) and not cfg.dry_run
+
     records: list[dict[str, Any]] = []
     if cfg.moviepilot.enabled:
-        client = MoviePilot(
+        mp = MoviePilot(
             cfg.moviepilot.url, cfg.moviepilot.token,
             sqlite_path=cfg.moviepilot.sqlite_path,
             page_size=cfg.moviepilot.page_size,
@@ -57,196 +165,92 @@ def run(cfg: Config, logger: logging.Logger) -> dict[str, Any]:
             retries=cfg.limits.http_retries,
         )
         try:
-            records = client.history(status=1)
-            logger.info("MoviePilot 成功记录 %d 条", len(records))
+            records = mp.history(window_days=cfg.window_days)
         except MoviePilotError as exc:
-            errors.append(f"MoviePilot 读取失败：{exc}")
-            logger.error("MoviePilot 读取失败：%s", exc)
+            errors.append(f"MoviePilot 记录获取失败：{exc}")
     else:
-        logger.info("MoviePilot 未启用，跳过基准采集")
+        errors.append("MoviePilot 未启用，无法核对入库")
 
-    items = intake_mod.build_items(
-        records, library_root=cfg.library_root, window_days=cfg.window_days
-    )
-    logger.info("聚合出待核对条目 %d 个", len(items))
-
-    # ---------- 2. 查本地 ----------
+    scope: dict[str, Any] = {}
+    items = intake_check.build_items(records, library_root=cfg.roots(),
+                                     window_days=cfg.window_days, stats=scope)
+    items = [item for item in items if not ignored(cfg, key=item.key, title=item.title)]
     for item in items:
-        intake_mod.scan_local(item)
+        intake_check.scan_local(item)
 
-    # ---------- 3. 查 Emby ----------
-    emby: Emby | None = None
+    if cfg.emby.enabled:
+        _collect_emby(cfg, items, deadline, errors)
+    else:
+        intake_check.mark_emby_skipped(items, "Emby 未启用")
+
+    cms_stats: dict[str, Any] = {"enabled": False}
+    if cfg.cms.enabled:
+        try:
+            cms = Cms(cfg.cms.sqlite_path, table=cfg.cms.table,
+                      window_days=cfg.cms.window_days)
+            cms_stats = cms_check(items, cms, library_root=cfg.library_root)
+            cms_stats["enabled"] = True
+            if cfg.cms.strict and cms_stats.get("orphans", 0):
+                errors.append(
+                    f"CMS 孤儿记录 {cms_stats['orphans']} 条（strict 模式计入异常）"
+                )
+        except CmsError as exc:
+            errors.append(f"CMS 核对失败：{exc}")
+            cms_stats = {"enabled": True, "error": str(exc)}
+
+    failures = retry_check.classify(records)
+    failure_dicts = [failure.to_dict() for failure in failures]
+
+    meta_stats: dict[str, Any] = {"checked": 0, "refreshable": [], "source_missing": []}
     if cfg.emby.enabled:
         emby = Emby(cfg.emby.url, cfg.emby.token,
                     timeout=cfg.limits.http_timeout_seconds,
                     retries=cfg.limits.http_retries)
-        try:
-            busy = emby.busy_tasks()
-            if busy:
-                logger.warning("Emby 正在扫描（%s），本轮跳过 Emby 比对", ", ".join(busy))
-                actions.append(f"Emby 扫描进行中，跳过比对：{', '.join(busy)}")
-            else:
-                series = emby.series()
-                episodes_by_series: dict[str, list[dict[str, Any]]] = {}
-                for entry in series:
-                    series_id = str(entry.get("Id") or "")
-                    if not series_id:
-                        continue
-                    try:
-                        episodes_by_series[series_id] = emby.episodes(series_id)
-                    except EmbyError as exc:
-                        logger.warning("读取剧集分集失败 %s：%s", entry.get("Name"), exc)
-                intake_mod.match_emby(items, series, episodes_by_series)
-                logger.info("Emby 比对完成，剧集 %d 部", len(series))
-        except EmbyError as exc:
-            errors.append(f"Emby 查询失败：{exc}")
-            logger.error("Emby 查询失败：%s", exc)
+        meta_stats = metadata_check.check(
+            emby, window_days=cfg.metadata_window_days,
+            library_root=cfg.roots(), deadline=deadline, errors=errors,
+        )
 
-    report["intake"] = intake_mod.summarize(items)
-    report["items"] = [item.to_dict() for item in items]
+    budget = Budget(f"{cfg.state_dir}/budget.json",
+                    per_day=1, total=max(1, cfg.limits.retry_max_attempts))
+    refreshed: list[dict[str, Any]] = []
+    if apply:
+        refreshed = _apply_refresh(cfg, items, meta_stats.get("refreshable", []),
+                                   budget, deadline, errors)
+        budget.prune({item.emby_series_id for item in items if item.emby_series_id})
+        budget.save()
 
-    # ---------- 4. 分级处理 ----------
-    if emby is not None and not cfg.dry_run:
-        refresh_budget = cfg.limits.refresh_series_per_run
-        for item in items:
-            if item.status != "missing_emby" or not item.emby_series_id:
-                continue
-            if refresh_budget <= 0:
-                actions.append("刷新次数已达上限，剩余条目留待下轮")
-                break
-            try:
-                status = emby.refresh(item.emby_series_id, recursive=False)
-                refresh_budget -= 1
-                actions.append(f"刷新 Emby 剧集：{item.title or item.key}（HTTP {status}）")
-                logger.info("刷新 %s -> HTTP %s", item.title or item.key, status)
-            except Exception as exc:  # noqa: BLE001 - 单条失败不影响整体
-                errors.append(f"刷新失败 {item.title or item.key}：{exc}")
-                logger.warning("刷新失败 %s：%s", item.title or item.key, exc)
-    elif emby is not None and cfg.dry_run:
-        pending = [item for item in items if item.status == "missing_emby" and item.emby_series_id]
-        if pending:
-            actions.append(f"DRY-RUN：本应刷新 {len(pending)} 部剧集，未执行")
+    snapshot = Snapshot(f"{cfg.state_dir}/snapshot.json")
+    changes = diff.compare(items, snapshot)
 
-    # ---------- 5. 失败记录分类 ----------
-    failures: list[retry_mod.Failure] = []
-    if cfg.moviepilot.enabled:
-        try:
-            client = MoviePilot(
-                cfg.moviepilot.url, cfg.moviepilot.token,
-                sqlite_path=cfg.moviepilot.sqlite_path,
-                page_size=cfg.moviepilot.page_size,
-                max_pages=cfg.moviepilot.max_pages,
-                timeout=cfg.limits.http_timeout_seconds,
-                retries=cfg.limits.http_retries,
-            )
-            raw_failures = client.history(status=0)
-            # 防御：部分版本会忽略 status 参数，成功记录不能算失败
-            raw_failures = [r for r in raw_failures if str(r.get("status")) != "1"]
-            failures = retry_mod.classify_all(raw_failures)
-        except MoviePilotError as exc:
-            errors.append(f"失败记录读取失败：{exc}")
-    report["retry"] = retry_mod.summarize(failures)
-    report["failures"] = [failure.to_dict() for failure in failures]
+    payload: dict[str, Any] = {
+        "stamp": stamp,
+        "duration_seconds": round(time.monotonic() - started, 1),
+        "version": report.VERSION,
+        "dry_run": not apply,
+        "summary": {**intake_check.summarize(items), **scope},
+        "items": [item.to_dict() for item in items],
+        "failures": failure_dicts,
+        "metadata": meta_stats,
+        "cms": cms_stats,
+        "changes": changes,
+        "refreshed": refreshed,
+        "errors": errors,
+        "config": cfg.summary(),
+    }
+    payload["todo"] = todo.build(payload)
+    paths = report.write(cfg.report_dir, payload, keep_days=cfg.report_keep_days)
+    paths["todo"] = report.write_todo(cfg.report_dir, payload["todo"])
 
-    budget = Budget(f"{cfg.state_dir}/retry.json",
-                    per_day=1, total=cfg.limits.retry_max_attempts)
-    retryable = [f for f in failures if f.category == "transient" and budget.allowed(f.record_id)]
-    if retryable and cfg.dry_run:
-        actions.append(f"DRY-RUN：{len(retryable)} 条网络类失败可重试，未执行")
-    elif retryable:
-        actions.append(f"{len(retryable)} 条网络类失败待重试（需人工确认后开启）")
-    budget.save()
+    if notify.should_notify(cfg, payload):
+        sent, message = notify.send(cfg, payload)
+        if not sent:
+            errors.append(f"通知发送失败：{message}")
 
-    # ---------- 6. 元数据检测 ----------
-    if emby is not None:
-        try:
-            candidates = emby.series() + emby.movies()
-            issues = metadata_mod.check(candidates, window_days=cfg.metadata_window_days)
-            report["metadata"] = metadata_mod.summarize(issues)
+    snapshot.save(diff.snapshot_items(items), stamp)
+    mark_run(cfg.state_dir, ok=not errors, stamp=stamp)
 
-            refreshable = [issue for issue in issues if issue.kind == "nfo_ready"]
-            if refreshable and cfg.dry_run:
-                actions.append(f"DRY-RUN：{len(refreshable)} 条元数据可刷新，未执行")
-            elif refreshable:
-                limit = cfg.limits.refresh_series_per_run
-                for issue in refreshable[:limit]:
-                    try:
-                        status = emby.refresh(issue.item_id, recursive=False)
-                        actions.append(f"刷新元数据：{issue.name}（HTTP {status}）")
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"元数据刷新失败 {issue.name}：{exc}")
-                if len(refreshable) > limit:
-                    actions.append(f"元数据刷新达上限，剩余 {len(refreshable) - limit} 条下轮处理")
-        except EmbyError as exc:
-            errors.append(f"元数据检测失败：{exc}")
-            logger.error("元数据检测失败：%s", exc)
-
-    # ---------- 7. 出报告 ----------
-    report["meta"]["elapsed_seconds"] = time.time() - started
-    paths = report_mod.write(report, cfg.report_dir, keep_days=cfg.report_keep_days)
-    report["paths"] = paths
-    logger.info("报告已写入：%s", paths["markdown"])
-
-    # ---------- 8. 通知 ----------
-    notifier = build_notifier(cfg.notify)
-    if notifier.enabled and _need_notify(report):
-        title, body = _compose_message(report, cfg)
-        ok, detail = notifier.send(title, body)
-        logger.info("通知发送%s：%s", "成功" if ok else "失败", detail)
-        actions.append(f"通知{'已发送' if ok else '发送失败'}：{detail}")
-
-    return report
-
-
-def _need_notify(report: dict[str, Any]) -> bool:
-    """只有异常、自动修复或待人工处理时才推送；全绿不打扰。"""
-    intake = report.get("intake", {})
-    meta = report.get("metadata", {})
-    retry = report.get("retry", {})
-    abnormal = (
-        intake.get("missing_strm", 0)
-        + intake.get("missing_emby", 0)
-        + intake.get("dir_missing", 0)
-        + intake.get("local_unreadable", 0)
-    )
-    return bool(
-        abnormal
-        or meta.get("total", 0)
-        or retry.get("transient", 0)
-        or retry.get("permanent", 0)
-        or report.get("errors")
-    )
-
-
-def _compose_message(report: dict[str, Any], cfg: Config) -> tuple[str, str]:
-    intake = report.get("intake", {})
-    meta = report.get("metadata", {})
-    retry = report.get("retry", {})
-    mode = "只读" if cfg.dry_run else "执行"
-
-    title = f"入库体检 {report['meta']['date'][:10]}（{mode}）"
-    lines = [
-        f"待核对 {intake.get('total', 0)} 条，正常 {intake.get('ok', 0)} 条",
-        f"本地缺 strm：{intake.get('missing_strm', 0)}",
-        f"Emby 缺集：{intake.get('missing_emby', 0)}",
-        f"目录异常：{intake.get('dir_missing', 0) + intake.get('local_unreadable', 0)}",
-        f"元数据待刷新：{meta.get('nfo_ready', 0)}，源数据缺失：{meta.get('source_missing', 0)}",
-        f"失败记录：可重试 {retry.get('transient', 0)}，不可重试 {retry.get('permanent', 0)}",
-    ]
-
-    abnormal = [item for item in report.get("items", []) if item.get("status") != "ok"]
-    if abnormal:
-        lines.append("")
-        lines.append("异常条目：")
-        for item in abnormal[: cfg.notify.max_items]:
-            lines.append(f"- {item.get('title') or item.get('key')}：{item.get('detail') or item.get('status')}")
-        if len(abnormal) > cfg.notify.max_items:
-            lines.append(f"- 其余 {len(abnormal) - cfg.notify.max_items} 条见报告")
-
-    if report.get("errors"):
-        lines.append("")
-        lines.append("运行错误：")
-        for error in report["errors"][:5]:
-            lines.append(f"- {error}")
-
-    return title, "\n".join(lines)
+    result.ok = not errors
+    result.report = payload
+    result.paths = paths
+    return result

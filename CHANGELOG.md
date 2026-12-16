@@ -1,5 +1,58 @@
 # 更新日志
 
+## 0.2.0
+
+以「把 0.1.x 里说得到但做不到的地方补齐」为目标的重构版本。核心逻辑重写，测试从 11 项扩到 28 项。
+
+### 修复（0.1.x 的实际缺陷）
+
+- **电影被当剧集处理**：电影条目不再套季集逻辑，改走 Movie 分支，消除「电影缺集」误报
+- **路径前缀裸比较**：`/media2` 不再被误判为 `/media` 下，改用 `os.sep` 边界判断
+- **本地扫描不递归**：剧集目录下的 `Season 1/` 子目录现在会被扫到
+- **时间口径不一致**：全部统一走 `clock`，不再混用 `datetime.now(timezone.utc)` 与 UTC+8
+- **Emby 查询失败仍出绿报告**：查询失败或整轮超时的条目显式标 `emby_skipped`，不再把「没查」显示成「正常」
+- **Emby 全库拉取**：`/Items` 改为分页（2000/页），只对匹配到的剧拉分集，大库不再超时
+- **刷新预算只判不扣**：`allowed()` 与 `consume()` 分离，dry-run 不再写状态文件
+- **`total_timeout_minutes` 未生效**：新增 `Deadline`，到点后不再发起新请求
+- **`skip` 类失败混入待处理**：`summarize()` 单独统计 skip，新增 `actionable` 计数
+- **通知重复打扰**：新增上轮快照对比，默认只推新增异常与恢复项
+- **Server酱 key 可能进日志**：通知统一走 `http.request()`，key 只出现在请求 URL，不进日志与正文
+- **`--daemon` 不跑首轮**：启动先跑一轮再进入调度
+- **健康检查只看 import**：`--health` 改为判断最近一次运行是否成功且未超过 2 个调度周期
+- **cron 语义含糊**：只接受 `M H * * *`、`*/N * * * *`、`M */H * * *`，其他写法启动即报错
+
+### 新增
+
+- `--demo`：离线演示，用内置假数据跑完整链路并打印报告，不连任何服务、不发通知
+- `--health`：业务级健康检查，供 Docker HEALTHCHECK 使用
+- 多媒体库根目录：`library_roots` / `INTAKE_LIBRARY_ROOTS`
+- 时区可配：`INTAKE_TZ_OFFSET`，默认 UTC+8，支持半小时时区
+- 越界记录统计：不在任何媒体库根下的记录计入 `out_of_scope`，无 dest 计入 `no_dest`
+- 上轮对比：报告新增「新增 / 恢复 / 持续 / 消失」章节
+- 人工待办清单：`todo-<时间戳>.md`，把整理失败、入库异常、可刷新元数据、CMS 孤儿收敛成清单
+- CMS 只读核对：动态探测表名与列名，只读 sqlite，`cms.strict` 可把孤儿记录计入异常
+- 异常静音：`ignore.paths` / `ignore.titles`
+- 配置校验：cron、数值范围、目录存在性、通知类型、`p115.enabled=true` 直接报错
+- 环境变量覆盖 `limits` 子段
+- Emby 分集并发拉取：`limits.emby_workers`（默认 4，1~16）
+- MoviePilot 翻页提前收敛：翻到早于窗口的页即停
+- `--check` 增加媒体库可读性检查（容器内 uid 是否有 r-x）
+
+### 变更
+
+- 报告文件名统一为 `report-<时间戳>.json/.md`，`latest.*` 原子写
+- 报告新增版本号、模式、本轮错误、配置摘要
+- compose 增加 `init: true`、`stop_grace_period`、日志轮转（10m × 3）
+- Dockerfile 增加 `STOPSIGNAL SIGTERM`，HEALTHCHECK 改为 `--health`
+- 移除未实现的 `p115` 配置段与 `list_dirs_per_run`，不再承诺做不到的事
+- README 重写，补齐 `--demo`、多根目录、时区、健康检查、已知限制
+
+### 安全
+
+- 默认 dry-run、媒体库只读挂载、非 root、只读根文件系统、`cap_drop: ALL`、`no-new-privileges` 全部保留
+- 明确不实现 115 目录巡检，配置开启即启动失败
+- 日志脱敏扩展到 URL path 中的长密钥片段
+
 ## 0.1.2
 
 ### 发布

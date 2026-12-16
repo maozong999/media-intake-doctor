@@ -1,162 +1,186 @@
-"""报告生成：JSON（机器读）+ Markdown（人读），并清理过期报告。"""
+"""报告输出：JSON（全量）+ Markdown（人看）+ 待办清单。
+
+- 原子写，权限 644（容器内非 root 也能读，宿主机能直接看）。
+- latest.json / latest.md 始终指向最近一轮，方便外部脚本取。
+- 按天清理，只删自己生成的文件，不碰目录里其他东西。
+"""
 from __future__ import annotations
 
 import json
 import os
 import tempfile
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from . import clock
 
+VERSION = "0.2.0"
+PREFIXES = ("report-", "todo-")
 
-def _atomic_write(path: Path, content: str) -> None:
+
+def _atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".report_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+            handle.write(text)
+        os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-        # 报告不含凭据，但也不该是 777；固定 644 便于宿主查看
-        os.chmod(path, 0o644)
     except OSError:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
 
 
-def _fmt_eps(eps: list[str], limit: int = 12) -> str:
-    if not eps:
-        return "-"
-    if len(eps) <= limit:
-        return ", ".join(eps)
-    return ", ".join(eps[:limit]) + f" …(+{len(eps) - limit})"
-
-
-def render_markdown(report: dict[str, Any]) -> str:
-    meta = report.get("meta", {})
-    intake = report.get("intake", {})
-    meta_check = report.get("metadata", {})
-    retry = report.get("retry", {})
-    actions = report.get("actions", [])
-
-    lines: list[str] = []
-    lines.append(f"# 媒体入库体检报告 {meta.get('date', '')}")
-    lines.append("")
-    mode = "DRY-RUN（只读）" if meta.get("dry_run") else "APPLY（允许写操作）"
-    lines.append(f"- 运行模式：{mode}")
-    lines.append(f"- 核对窗口：近 {meta.get('window_days')} 天")
-    lines.append(f"- 耗时：{meta.get('elapsed_seconds', 0):.1f}s")
-    lines.append("")
-
-    lines.append("## 一、入库核对")
-    lines.append("")
-    lines.append("| 指标 | 数量 |")
-    lines.append("| --- | --- |")
-    for label, key in (
-        ("待核对条目", "total"),
-        ("正常", "ok"),
-        ("本地缺 strm", "missing_strm"),
-        ("Emby 缺集", "missing_emby"),
-        ("目录不存在", "dir_missing"),
-        ("目录不可读", "local_unreadable"),
-        ("无法解析集号", "no_episode_parsed"),
-    ):
-        lines.append(f"| {label} | {intake.get(key, 0)} |")
-    lines.append("")
-
-    abnormal = [item for item in report.get("items", []) if item.get("status") != "ok"]
-    if abnormal:
-        lines.append("### 异常明细")
-        lines.append("")
-        lines.append("| 标题 | 状态 | 缺本地 | 缺 Emby | 说明 |")
-        lines.append("| --- | --- | --- | --- | --- |")
-        for item in abnormal[:50]:
-            lines.append(
-                f"| {item.get('title') or '-'} | {item.get('status')} | "
-                f"{_fmt_eps(item.get('missing_local', []))} | "
-                f"{_fmt_eps(item.get('missing_emby', []))} | {item.get('detail') or '-'} |"
-            )
-        if len(abnormal) > 50:
-            lines.append(f"| … | 其余 {len(abnormal) - 50} 条见 JSON | | | |")
-        lines.append("")
-
-    lines.append("## 二、元数据新鲜度")
-    lines.append("")
-    lines.append(f"- 近 {meta.get('metadata_window_days')} 天入库条目中存在问题：{meta_check.get('total', 0)}")
-    lines.append(f"- nfo 有内容但 Emby 未生效（可刷新）：{meta_check.get('nfo_ready', 0)}")
-    lines.append(f"- 源数据缺失（刷新无效，仅报告）：{meta_check.get('source_missing', 0)}")
-    lines.append("")
-
-    for title, key in (("可刷新条目", "refreshable"), ("源数据缺失（需人工）", "unfixable")):
-        entries = meta_check.get(key, [])
-        if not entries:
+def _cleanup(directory: Path, keep_days: int) -> None:
+    if keep_days <= 0:
+        return
+    cutoff = clock.now().timestamp() - keep_days * 86400
+    for entry in directory.iterdir():
+        if not entry.is_file() or not entry.name.startswith(PREFIXES):
             continue
-        lines.append(f"### {title}")
-        lines.append("")
-        lines.append("| 名称 | 问题 |")
-        lines.append("| --- | --- |")
-        for entry in entries[:30]:
-            problems = ", ".join(entry.get("problems", []))
-            lines.append(f"| {entry.get('name') or '-'} | {problems} |")
-        lines.append("")
-
-    lines.append("## 三、失败记录")
-    lines.append("")
-    lines.append(f"- 幂等跳过（不计失败）：{retry.get('skip', 0)}")
-    lines.append(f"- 可重试（网络类）：{retry.get('transient', 0)}")
-    lines.append(f"- 不可重试（源缺失/权限）：{retry.get('permanent', 0)}")
-    lines.append(f"- 未分类：{retry.get('unknown', 0)}")
-    lines.append("")
-
-    lines.append("## 四、本次动作")
-    lines.append("")
-    if actions:
-        for action in actions:
-            lines.append(f"- {action}")
-    else:
-        lines.append("- 无（只读模式或无需处理）")
-    lines.append("")
-
-    return "\n".join(lines)
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except OSError:
+            continue
 
 
-def write(report: dict[str, Any], report_dir: str, *, keep_days: int = 30) -> dict[str, str]:
-    base = Path(report_dir)
-    stamp = report.get("meta", {}).get("stamp") or clock.now().strftime("%Y%m%d-%H%M%S")
-    payload = json.dumps(report, ensure_ascii=False, indent=2)
-    markdown = render_markdown(report)
+def write(report_dir: str, payload: dict[str, Any], *, keep_days: int = 30) -> dict[str, str]:
+    directory = Path(report_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = str(payload.get("stamp") or clock.now().strftime("%Y-%m-%d %H:%M:%S"))
+    slug = stamp.replace(":", "").replace(" ", "-")
 
-    json_path = base / f"intake-{stamp}.json"
-    md_path = base / f"intake-{stamp}.md"
-    _atomic_write(json_path, payload)
-    _atomic_write(md_path, markdown)
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    md_text = render_markdown(payload)
 
-    latest_json = base / "latest.json"
-    latest_md = base / "latest.md"
-    _atomic_write(latest_json, payload)
-    _atomic_write(latest_md, markdown)
+    json_path = directory / f"report-{slug}.json"
+    md_path = directory / f"report-{slug}.md"
+    _atomic(json_path, json_text)
+    _atomic(md_path, md_text)
+    _atomic(directory / "latest.json", json_text)
+    _atomic(directory / "latest.md", md_text)
+    _cleanup(directory, keep_days)
 
-    _cleanup(base, keep_days)
     return {
         "json": str(json_path),
         "markdown": str(md_path),
-        "latest_json": str(latest_json),
-        "latest_md": str(latest_md),
+        "latest_json": str(directory / "latest.json"),
+        "latest_md": str(directory / "latest.md"),
     }
 
 
-def _cleanup(base: Path, keep_days: int) -> None:
-    if keep_days <= 0:
-        return
-    cutoff = clock.now() - timedelta(days=keep_days)
-    try:
-        for entry in base.glob("intake-*.*"):
-            try:
-                if clock.from_timestamp(entry.stat().st_mtime) < cutoff:
-                    entry.unlink()
-            except OSError:
-                continue
-    except OSError:
-        return
+def write_todo(report_dir: str, text: str) -> str:
+    directory = Path(report_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "todo-latest.md"
+    _atomic(path, text)
+    return str(path)
+
+
+def render_markdown(payload: dict[str, Any]) -> str:
+    summary = payload.get("summary", {}) or {}
+    changes = payload.get("changes", {}) or {}
+    meta = payload.get("metadata", {}) or {}
+    cms = payload.get("cms", {}) or {}
+    errors = payload.get("errors", []) or []
+    mode = "演练（未写入）" if payload.get("dry_run") else "执行（已写入）"
+
+    lines: list[str] = []
+    lines.append(f"# 媒体入库体检报告 {payload.get('stamp', '')}")
+    lines.append("")
+    lines.append(f"- 版本：{payload.get('version', VERSION)}　模式：{mode}"
+                 f"　耗时：{payload.get('duration_seconds', 0)}s")
+    lines.append(f"- 条目：{summary.get('total', 0)}（剧集 {summary.get('tv', 0)} / 电影 {summary.get('movie', 0)}）")
+    lines.append(f"- 正常：{summary.get('ok', 0)}　本地缺 strm：{summary.get('missing_strm', 0)}"
+                 f"　Emby 缺集：{summary.get('missing_emby', 0)}")
+    lines.append(f"- 目录缺失：{summary.get('dir_missing', 0)}　目录不可读：{summary.get('local_unreadable', 0)}"
+                 f"　无法解析季集：{summary.get('no_episode_parsed', 0)}"
+                 f"　Emby 未比对：{summary.get('emby_skipped', 0)}")
+    if cms.get("enabled"):
+        lines.append(f"- CMS：记录 {cms.get('records', 0)} 条，孤儿 {cms.get('orphans', 0)} 条，"
+                     f"未登记 {cms.get('untracked', 0)} 条")
+    lines.append("")
+
+    if errors:
+        lines.append("## 本轮错误")
+        lines.append("")
+        for error in errors:
+            lines.append(f"- {error}")
+        lines.append("")
+
+    if changes.get("has_baseline"):
+        lines.append("## 与上轮对比")
+        lines.append("")
+        lines.append(f"- 新增异常：{changes.get('new_count', 0)}　"
+                     f"已恢复：{changes.get('recovered_count', 0)}　"
+                     f"持续异常：{changes.get('persistent_count', 0)}　"
+                     f"本轮未出现：{changes.get('vanished_count', 0)}")
+        lines.append("")
+        for entry in changes.get("new", [])[:20]:
+            lines.append(f"- 新增：{entry.get('title')}（{entry.get('status')}）")
+        for entry in changes.get("recovered", [])[:20]:
+            lines.append(f"- 恢复：{entry.get('title')}")
+        lines.append("")
+    else:
+        lines.append("## 与上轮对比")
+        lines.append("")
+        lines.append("首轮运行，无基线。")
+        lines.append("")
+
+    abnormal = [item for item in payload.get("items", []) if item.get("status") != "ok"]
+    if abnormal:
+        lines.append(f"## 入库异常（{len(abnormal)} 条）")
+        lines.append("")
+        lines.append("| 标题 | 类型 | 状态 | 缺集 | 说明 |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for item in abnormal[:50]:
+            missing = item.get("missing_local") or item.get("missing_emby") or []
+            missing_text = ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "")
+            lines.append(
+                f"| {item.get('title') or item.get('key')} | "
+                f"{'电影' if item.get('media_type') == 'movie' else '剧集'} | "
+                f"{item.get('status')} | {missing_text or '-'} | {item.get('detail') or '-'} |"
+            )
+        if len(abnormal) > 50:
+            lines.append(f"| … | | | 其余 {len(abnormal) - 50} 条见 JSON | |")
+        lines.append("")
+
+    failures = [f for f in payload.get("failures", []) if f.get("category") != "skip"]
+    if failures:
+        lines.append(f"## 整理失败（{len(failures)} 条，已排除幂等跳过）")
+        lines.append("")
+        lines.append("| 标题 | 阶段 | 分类 | 错误 |")
+        lines.append("| --- | --- | --- | --- |")
+        for failure in failures[:50]:
+            errmsg = str(failure.get("errmsg") or "").replace("|", "/")[:100]
+            lines.append(f"| {failure.get('title') or '-'} | {failure.get('stage') or '-'} | "
+                         f"{failure.get('category')} | {errmsg or '-'} |")
+        lines.append("")
+
+    if meta.get("checked"):
+        lines.append("## 元数据新鲜度")
+        lines.append("")
+        lines.append(f"- 检查近 {meta.get('window_days', 0)} 天入库 {meta.get('checked', 0)} 条")
+        lines.append(f"- 可刷新（nfo 有内容但 Emby 未生效）：{len(meta.get('refreshable', []))}")
+        lines.append(f"- 源数据缺失（nfo 本身没内容）：{len(meta.get('source_missing', []))}")
+        lines.append("")
+        for entry in meta.get("refreshable", [])[:20]:
+            lines.append(f"- 可刷新：{entry.get('name')}（{', '.join(entry.get('problems', []))}）")
+        lines.append("")
+
+    refreshed = payload.get("refreshed", [])
+    if refreshed:
+        lines.append(f"## 本轮刷新（{len(refreshed)} 条）")
+        lines.append("")
+        for entry in refreshed:
+            flag = "成功" if entry.get("ok") else f"失败 HTTP {entry.get('status')}"
+            lines.append(f"- {entry.get('name')}：{flag}")
+        lines.append("")
+
+    lines.append("## 配置摘要")
+    lines.append("")
+    lines.append(f"```\n{payload.get('config', '')}\n```")
+    lines.append("")
+    return "\n".join(lines)

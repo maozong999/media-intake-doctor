@@ -1,9 +1,16 @@
-"""Emby 数据源：只读查询 + 受控刷新。"""
+"""Emby 数据源：只读查询 + 受控刷新。
+
+分页拉取：大库（几万集）一次 Limit=100000 会被服务端截断或超时，
+这里按 StartIndex 循环，直到拿满 TotalRecordCount 或返回空页。
+"""
 from __future__ import annotations
 
 from typing import Any
 
 from .. import http
+
+PAGE_SIZE = 2000
+MAX_PAGES = 200
 
 
 class EmbyError(Exception):
@@ -27,6 +34,29 @@ class Emby:
         return http.get_json(f"{self.url}/emby{path}{query}", headers=self._headers(),
                              timeout=self.timeout, retries=self.retries)
 
+    def _items(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """分页拉取 /Items，返回全部条目。"""
+        collected: list[dict[str, Any]] = []
+        start = 0
+        for _ in range(MAX_PAGES):
+            page_params = dict(params)
+            page_params["StartIndex"] = start
+            page_params["Limit"] = PAGE_SIZE
+            payload = self._get("/Items", page_params) or {}
+            if not isinstance(payload, dict):
+                break
+            batch = payload.get("Items") or []
+            if not isinstance(batch, list) or not batch:
+                break
+            collected.extend(item for item in batch if isinstance(item, dict))
+            total = payload.get("TotalRecordCount")
+            start += len(batch)
+            if isinstance(total, int) and start >= total:
+                break
+            if len(batch) < PAGE_SIZE:
+                break
+        return collected
+
     # ---------- 查询 ----------
 
     def system_info(self) -> dict[str, Any]:
@@ -45,41 +75,39 @@ class Emby:
         return busy
 
     def series(self) -> list[dict[str, Any]]:
-        payload = self._get("/Items", {
+        return self._items({
             "IncludeItemTypes": "Series",
             "Recursive": "true",
             "Fields": "Path,ProviderIds",
-            "Limit": 100000,
-        }) or {}
-        return payload.get("Items", []) if isinstance(payload, dict) else []
+        })
 
     def episodes(self, series_id: str) -> list[dict[str, Any]]:
-        payload = self._get("/Items", {
+        return self._items({
             "ParentId": series_id,
             "IncludeItemTypes": "Episode",
             "Recursive": "true",
             "Fields": "Path,ProviderIds,ImageTags,MediaSources,Overview,IndexNumber,"
                       "ParentIndexNumber,DateCreated,PremiereDate",
-            "Limit": 100000,
-        }) or {}
-        return payload.get("Items", []) if isinstance(payload, dict) else []
+        })
 
     def movies(self) -> list[dict[str, Any]]:
-        payload = self._get("/Items", {
+        return self._items({
             "IncludeItemTypes": "Movie",
             "Recursive": "true",
             "Fields": "Path,ProviderIds,ImageTags,MediaSources,Overview,DateCreated",
-            "Limit": 100000,
-        }) or {}
-        return payload.get("Items", []) if isinstance(payload, dict) else []
+        })
 
     def item(self, item_id: str) -> dict[str, Any]:
         return self._get(f"/Items/{item_id}") or {}
 
     # ---------- 写操作 ----------
 
-    def refresh(self, item_id: str, *, recursive: bool = False) -> int:
-        """刷新元数据。默认不覆盖已有元数据与图片。"""
+    def refresh(self, item_id: str, *, recursive: bool = False) -> tuple[int, bool]:
+        """刷新元数据。默认不覆盖已有元数据与图片。
+
+        返回 (HTTP 状态码, 是否成功)。旧实现只返回状态码，调用方把 404
+        也当成功写进报告，属于假成功，这里显式判定 2xx。
+        """
         params = {
             "Recursive": "true" if recursive else "false",
             "MetadataRefreshMode": "Default",
@@ -92,7 +120,7 @@ class Emby:
             f"{self.url}/emby/Items/{item_id}/Refresh?{query}",
             method="POST", headers=self._headers(), timeout=self.timeout, retries=0,
         )
-        return status
+        return status, 200 <= status < 300
 
     def probe(self) -> dict[str, Any]:
         info = self.system_info()

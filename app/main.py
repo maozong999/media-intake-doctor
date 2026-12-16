@@ -1,9 +1,11 @@
-"""入口：一次性执行 / 常驻调度 / 自检。
+"""命令行入口。
 
-安全默认：
-- 不带 --apply 一律 dry-run。
-- 常驻模式用文件锁防止重叠执行。
-- 收到 SIGTERM 后完成当前轮次再退出。
+子命令：
+  --check     只做连通性与配置自检，不写任何业务数据
+  --once      跑一轮后退出（默认演练）
+  --daemon    常驻，按 schedule 定时跑，启动先跑一轮
+  --health    容器健康检查：看最近一次运行是否成功且未过期
+  --apply     允许写操作（刷新元数据），需同时关闭 dry_run
 """
 from __future__ import annotations
 
@@ -13,205 +15,212 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import time
-from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import clock
-from . import config as config_mod
-from . import log as log_mod
-from . import runner
-from .sources.emby import Emby, EmbyError
-from .sources.moviepilot import MoviePilot, MoviePilotError
+from . import clock, config as config_mod, cron, log as log_mod, report
+from .runner import run_once
+from .state import last_run
 
-_STOP = False
-
-
-def _handle_signal(signum, frame):  # noqa: ARG001
-    global _STOP
-    _STOP = True
+def setup_logging(log_dir: str, verbose: bool) -> None:
+    """复用 app.log：stdout + 文件，且带凭据脱敏过滤器。"""
+    log_mod.setup(log_dir, logging.DEBUG if verbose else logging.INFO)
 
 
-def parse_cron(expr: str) -> tuple[int, int]:
-    """只支持 'M H * * *' 与 '*/N * * * *'，够用且可预测。"""
-    parts = expr.split()
-    if len(parts) != 5:
-        raise ValueError(f"cron 表达式需 5 段：{expr!r}")
-    minute, hour, dom, month, dow = parts
-    if dom != "*" or month != "*" or dow != "*":
-        raise ValueError("仅支持每天固定时刻，日/月/周字段必须为 *")
+def selfcheck(cfg) -> int:
+    """自检：配置、目录、数据源连通性。不写业务数据。"""
+    log = logging.getLogger("intake.selfcheck")
+    problems: list[str] = []
 
-    if minute.startswith("*/"):
-        step = int(minute[2:])
-        if not 1 <= step <= 59:
-            raise ValueError("分钟步长需在 1-59")
-        return -step, int(hour) if hour != "*" else -1
+    log.info("配置：%s", cfg.summary())
+    try:
+        log.info("调度：%s", cron.parse(cfg.schedule).describe())
+    except cron.CronError as exc:
+        problems.append(f"schedule 非法：{exc}")
 
-    return int(minute), int(hour)
+    for name, path in (("state_dir", cfg.state_dir), ("report_dir", cfg.report_dir),
+                       ("log_dir", cfg.log_dir)):
+        try:
+            Path(path).mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path, prefix=".probe-", delete=True):
+                pass
+            log.info("%s 可写：%s", name, path)
+        except OSError as exc:
+            problems.append(f"{name} 不可写：{path}（{exc.__class__.__name__}）")
+
+    for root in cfg.roots():
+        if not os.access(root, os.R_OK | os.X_OK):
+            problems.append(f"媒体库不可读：{root}（容器内 uid 需有 r-x 权限）")
+        else:
+            log.info("媒体库可读：%s", root)
+
+    if cfg.moviepilot.enabled:
+        from .sources.moviepilot import MoviePilot, MoviePilotError
+        mp = MoviePilot(cfg.moviepilot.url, cfg.moviepilot.token,
+                        sqlite_path=cfg.moviepilot.sqlite_path,
+                        timeout=cfg.limits.http_timeout_seconds, retries=0)
+        try:
+            log.info("MoviePilot：%s", mp.probe())
+        except (MoviePilotError, Exception) as exc:  # noqa: BLE001
+            problems.append(f"MoviePilot 不可用：{exc}")
+
+    if cfg.emby.enabled:
+        from .sources.emby import Emby, EmbyError
+        emby = Emby(cfg.emby.url, cfg.emby.token,
+                    timeout=cfg.limits.http_timeout_seconds, retries=0)
+        try:
+            log.info("Emby：%s", emby.probe())
+        except (EmbyError, Exception) as exc:  # noqa: BLE001
+            problems.append(f"Emby 不可用：{exc}")
+
+    if cfg.cms.enabled:
+        from .sources.cms import Cms, CmsError
+        try:
+            log.info("CMS：%s", Cms(cfg.cms.sqlite_path, table=cfg.cms.table).probe())
+        except CmsError as exc:
+            problems.append(f"CMS 不可用：{exc}")
+
+    if problems:
+        for problem in problems:
+            log.error("自检失败：%s", problem)
+        return 1
+    log.info("自检通过")
+    return 0
 
 
-def next_run(expr: str, now: datetime | None = None) -> datetime:
-    minute, hour = parse_cron(expr)
-    now = now or clock.now()
+def health(cfg) -> int:
+    """容器健康检查：最近一次运行成功，且不超过 2 个调度周期。"""
+    log = logging.getLogger("intake.health")
+    info = last_run(cfg.state_dir)
+    if not info:
+        log.error("尚无运行记录")
+        return 1
+    if not info.get("ok"):
+        log.error("最近一次运行失败：%s", info.get("stamp"))
+        return 1
+    try:
+        schedule = cron.parse(cfg.schedule)
+        interval = schedule.interval_seconds()
+    except cron.CronError:
+        interval = 86400
+    age = clock.now().timestamp() - float(info.get("epoch") or 0)
+    if age > max(interval * 2, 3600):
+        log.error("最近一次运行已过期：%.0f 秒前", age)
+        return 1
+    log.info("健康：最近运行 %s", info.get("stamp"))
+    return 0
 
-    if minute < 0:  # */N 分钟
-        step = -minute
-        base = now.replace(second=0, microsecond=0)
-        add = step - (base.minute % step)
-        return base + timedelta(minutes=add)
 
-    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if target <= now:
-        target += timedelta(days=1)
-    return target
-
-
-def _acquire_lock(path: str):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "w", encoding="utf-8")
+def _acquire_lock(state_dir: str):
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    path = Path(state_dir) / "intake.lock"
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         return None
-    handle.write(str(os.getpid()))
-    handle.flush()
     return handle
 
 
-def selfcheck(cfg: config_mod.Config, logger: logging.Logger) -> int:
-    """只读自检：配置、连通性、目录可读性。不写任何数据。"""
-    failures = 0
-
-    if cfg.moviepilot.enabled:
-        try:
-            client = MoviePilot(
-                cfg.moviepilot.url, cfg.moviepilot.token,
-                sqlite_path=cfg.moviepilot.sqlite_path,
-                timeout=cfg.limits.http_timeout_seconds,
-                retries=cfg.limits.http_retries,
-            )
-            stats = client.probe()
-            logger.info("MoviePilot 连通正常：成功 %d 条，失败 %d 条",
-                        stats["success"], stats["failed"])
-        except MoviePilotError as exc:
-            logger.error("MoviePilot 自检失败：%s", exc)
-            failures += 1
-
-    if cfg.emby.enabled:
-        try:
-            emby = Emby(cfg.emby.url, cfg.emby.token,
-                        timeout=cfg.limits.http_timeout_seconds,
-                        retries=cfg.limits.http_retries)
-            info = emby.probe()
-            logger.info("Emby 连通正常：%s v%s", info.get("server"), info.get("version"))
-        except EmbyError as exc:
-            logger.error("Emby 自检失败：%s", exc)
-            failures += 1
-
-    root = Path(cfg.library_root)
-    if root.is_dir():
-        try:
-            next(root.iterdir(), None)
-            logger.info("媒体目录可读：%s", root)
-        except OSError as exc:
-            logger.error("媒体目录不可读：%s（%s）", root, exc)
-            failures += 1
-    else:
-        logger.error("媒体目录不存在：%s", root)
-        failures += 1
-
-    for directory in (cfg.state_dir, cfg.report_dir, cfg.log_dir):
-        try:
-            Path(directory).mkdir(parents=True, exist_ok=True)
-            probe = Path(directory) / ".write_test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-            logger.info("目录可写：%s", directory)
-        except OSError as exc:
-            logger.error("目录不可写：%s（%s）", directory, exc)
-            failures += 1
-
-    return 0 if failures == 0 else 1
-
-
-def run_once(cfg: config_mod.Config, logger: logging.Logger) -> int:
-    lock = _acquire_lock(f"{cfg.state_dir}/intake.lock")
+def daemon(cfg, apply: bool) -> int:
+    log = logging.getLogger("intake.daemon")
+    lock = _acquire_lock(cfg.state_dir)
     if lock is None:
-        logger.warning("已有实例在运行，本轮跳过")
-        return 0
-    try:
-        result = runner.run(cfg, logger)
-        intake = result.get("intake", {})
-        logger.info(
-            "本轮完成：条目 %d，正常 %d，缺 strm %d，缺 Emby %d，错误 %d",
-            intake.get("total", 0), intake.get("ok", 0),
-            intake.get("missing_strm", 0), intake.get("missing_emby", 0),
-            len(result.get("errors", [])),
-        )
-        return 0
-    except Exception as exc:  # noqa: BLE001 - 顶层兜底，保证进程不静默退出
-        logger.exception("本轮执行异常：%s", exc)
+        log.error("已有实例在运行，退出")
         return 1
-    finally:
+
+    stop = {"flag": False}
+
+    def _stop(signum, _frame):
+        log.info("收到信号 %s，本轮结束后退出", signum)
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    schedule = cron.parse(cfg.schedule)
+    log.info("常驻启动，调度：%s", schedule.describe())
+
+    while not stop["flag"]:
         try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-            lock.close()
-        except OSError:
-            pass
+            result = run_once(cfg, apply=apply)
+            log.info("本轮完成：ok=%s 报告=%s", result.ok, result.paths.get("markdown", ""))
+        except Exception:  # noqa: BLE001 - 常驻模式不能因单轮异常退出
+            log.exception("本轮异常")
 
-
-def daemon(cfg: config_mod.Config, logger: logging.Logger) -> int:
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    logger.info("常驻模式启动，计划：%s", cfg.schedule)
-    while not _STOP:
-        target = next_run(cfg.schedule)
-        logger.info("下次执行：%s", target.strftime("%Y-%m-%d %H:%M:%S"))
-        while not _STOP and clock.now() < target:
-            time.sleep(min(30, max(1, (target - clock.now()).total_seconds())))
-        if _STOP:
+        if stop["flag"]:
             break
-        run_once(cfg, logger)
+        next_at = schedule.next_run(clock.now())
+        wait = max(1.0, (next_at - clock.now()).total_seconds())
+        log.info("下次运行：%s（%.0f 秒后）", next_at.strftime("%Y-%m-%d %H:%M:%S"), wait)
+        deadline = time.monotonic() + wait
+        while not stop["flag"] and time.monotonic() < deadline:
+            time.sleep(min(30.0, max(0.5, deadline - time.monotonic())))
 
-    logger.info("收到退出信号，已停止")
+    lock.close()
     return 0
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="media-intake-doctor", description="媒体入库体检")
+    parser.add_argument("--config", default=os.environ.get("MID_CONFIG", "/config/config.toml"))
+    parser.add_argument("--check", action="store_true", help="只做自检")
+    parser.add_argument("--once", action="store_true", help="跑一轮后退出")
+    parser.add_argument("--daemon", action="store_true", help="常驻定时运行")
+    parser.add_argument("--health", action="store_true", help="健康检查")
+    parser.add_argument("--apply", action="store_true", help="允许写操作")
+    parser.add_argument("--dry-run", action="store_true", help="强制演练")
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--demo", action="store_true",
+                        help="离线演示：用内置假数据跑一遍，不连任何服务")
+    parser.add_argument("--version", action="store_true")
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="media-intake-doctor",
-        description="媒体入库体检：MoviePilot → 本地 strm → Emby 三层核对",
-    )
-    parser.add_argument("--config", default=None, help="配置文件路径（默认 /config/config.toml）")
-    parser.add_argument("--once", action="store_true", help="执行一轮后退出")
-    parser.add_argument("--daemon", action="store_true", help="常驻按 schedule 执行")
-    parser.add_argument("--check", action="store_true", help="只做配置与连通性自检")
-    parser.add_argument("--apply", action="store_true", help="允许写操作（默认只读）")
-    parser.add_argument("--dry-run", action="store_true", help="强制只读（覆盖配置）")
-    parser.add_argument("--verbose", action="store_true", help="输出调试日志")
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
+    if args.version:
+        print(report.VERSION)
+        return 0
+
+    if args.demo:
+        from . import demo
+        return demo.run(os.environ.get("INTAKE_REPORT_DIR") or None)
 
     try:
         cfg = config_mod.load(args.config)
     except config_mod.ConfigError as exc:
-        print(f"[配置错误] {exc}", file=sys.stderr)
+        print(f"配置错误：{exc}", file=sys.stderr)
         return 2
 
-    if args.apply:
-        cfg.dry_run = False
+    setup_logging(cfg.log_dir, args.verbose)
+    log = logging.getLogger("intake.main")
+
     if args.dry_run:
         cfg.dry_run = True
-
-    logger = log_mod.setup(cfg.log_dir, logging.DEBUG if args.verbose else logging.INFO)
-    logger.info("启动：%s", cfg.summary())
+    apply = bool(args.apply) and not cfg.dry_run
+    if args.apply and cfg.dry_run:
+        log.warning("配置为 dry_run，--apply 被忽略；如需写入请设置 dry_run=false")
 
     if args.check:
-        return selfcheck(cfg, logger)
+        return selfcheck(cfg)
+    if args.health:
+        return health(cfg)
     if args.daemon:
-        return daemon(cfg, logger)
-    return run_once(cfg, logger)
+        return daemon(cfg, apply)
+    if args.once:
+        result = run_once(cfg, apply=apply)
+        log.info("完成：ok=%s 报告=%s", result.ok, result.paths.get("markdown", ""))
+        return 0 if result.ok else 1
+
+    build_parser().print_help()
+    return 0
 
 
 if __name__ == "__main__":

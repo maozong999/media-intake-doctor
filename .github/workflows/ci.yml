@@ -43,3 +43,9 @@ jobs:
       - name: 镜像内自检
         run: |
           docker run --rm --entrypoint python media-intake-doctor:ci -c "import app.main; print('import ok')"
+          docker run --rm media-intake-doctor:ci --version
+      - name: 镜像内离线演示
+        run: |
+          docker run --rm --read-only --tmpfs /tmp:size=16m \
+            --user 10001:10001 media-intake-doctor:ci --demo | tee /tmp/demo.md
+          grep -q "媒体入库体检报告" /tmp/demo.md

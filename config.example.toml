@@ -1,12 +1,20 @@
 # media-intake-doctor 配置示例
 # 复制为 config.toml 后修改；容器内路径为 /config/config.toml
 # 所有凭据都可用环境变量覆盖，推荐用环境变量注入，避免写进文件。
+# 时区默认 UTC+8，海外环境可用环境变量 INTAKE_TZ_OFFSET 覆盖（如 0、-5、5.5）。
 
-# 每天执行时刻（5 段 cron，仅支持「分 时 * * *」或「*/N * * * *」）
+# 执行时刻。只支持三种写法，其他写法启动时直接报错，不做猜测：
+#   "10 7 * * *"    每天 07:10
+#   "*/30 * * * *"  每 30 分钟
+#   "15 */6 * * *"  每 6 小时的第 15 分
 schedule = "10 7 * * *"
 
 # 媒体库根目录（容器内路径），必须与 MoviePilot 的 dest 路径前缀一致
 library_root = "/media"
+
+# 多个媒体库根目录（可选）。配置后覆盖 library_root，例如：
+# library_roots = ["/media/movies", "/media/tv"]
+library_roots = []
 
 # 入库核对窗口：只看最近 N 天的成功记录
 window_days = 2
@@ -26,14 +34,14 @@ report_keep_days = 30
 [limits]
 # 单轮最多刷新多少部剧集，防止一次打爆 Emby
 refresh_series_per_run = 10
-# 单轮最多列多少个 115 目录（115 默认关闭，开启后生效）
-list_dirs_per_run = 20
-# 单条失败记录累计重试上限
+# 单条记录累计提醒上限（不是自动重试次数，本工具不自动重试）
 retry_max_attempts = 3
 # 单轮总超时（分钟），超时后不再发起新请求
 total_timeout_minutes = 20
 http_timeout_seconds = 15
 http_retries = 2
+# 拉取 Emby 分集的并发数，1~16；大库可调高，Emby 弱机建议 2~4
+emby_workers = 4
 
 [moviepilot]
 enabled = true
@@ -52,18 +60,13 @@ enabled = true
 url = ""
 # Emby 后台 → API 密钥
 token = ""
-user_id = ""
 
 [cms]
-# cloud-media-sync 增量记录，默认关闭
+# cloud-media-sync 增量记录，默认关闭；只读打开数据库，不写库
 enabled = false
 sqlite_path = ""
-
-[p115]
-# 115 目录巡检，默认关闭；开启会显著增加风控风险
-enabled = false
-cookie_file = ""
-interval_seconds = 1.2
+# true 时「CMS 有记录但本地文件不存在」计入异常并推送
+strict = false
 
 [notify]
 # none / serverchan / webhook
@@ -74,3 +77,12 @@ key = ""
 webhook_url = ""
 # 推送里最多列多少条异常
 max_items = 15
+# true = 只推新增异常与恢复项，持续异常不重复打扰
+only_changes = true
+
+[ignore]
+# 长期不处理的条目可以静音，避免每天重复出现
+# 路径前缀匹配
+paths = []
+# 标题关键字匹配
+titles = []

@@ -1,110 +1,96 @@
-"""HTTP 客户端：标准库实现，统一超时、重试与错误分类。
+"""HTTP 客户端：只用标准库，统一超时、重试与脱敏。
 
-安全约束：
+安全要点：
 - 只允许 http/https。
-- 不把完整 URL（可能含 token 查询参数）写进异常信息。
-- 只对幂等的 GET 重试，POST 不自动重试，避免重复触发刷新或整理。
+- GET 可重试（429/5xx/网络错误），POST 一律不重试，避免重复触发写操作。
+- 任何异常信息、日志、通知正文里的 URL 都先脱敏：query 全去，
+  path 里像密钥的片段（SCT 开头、32 位以上十六进制）替换为 ***。
 """
 from __future__ import annotations
 
 import json
-import socket
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
-USER_AGENT = "media-intake-doctor/0.1 (+https://github.com/)"
+_SECRET_PATH = re.compile(r"(SCT[A-Za-z0-9]{8,}|[A-Za-z0-9_-]{32,})")
 
 
 class HttpError(Exception):
-    """网络或协议错误，带可读分类。"""
-
-    def __init__(self, kind: str, detail: str, status: int | None = None):
-        super().__init__(f"{kind}: {detail}")
-        self.kind = kind
-        self.detail = detail
+    def __init__(self, message: str, *, status: int = 0):
+        super().__init__(message)
         self.status = status
 
 
-def _safe_url(url: str) -> str:
-    """去掉查询串，避免 token 泄漏到日志。"""
-    parsed = urllib.parse.urlsplit(url)
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+def safe_url(url: str) -> str:
+    """去掉 query，脱敏 path 中的密钥片段。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "(非法 URL)"
+    path = _SECRET_PATH.sub("***", parts.path)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
-def request(
-    url: str,
-    *,
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    body: dict[str, Any] | None = None,
-    timeout: int = 15,
-    retries: int = 2,
-) -> tuple[int, bytes]:
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise HttpError("scheme", f"不支持的协议：{parsed.scheme}")
+def _check_scheme(url: str) -> None:
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise HttpError(f"不支持的协议：{scheme or '(空)'}")
 
-    data = None
-    final_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if headers:
-        final_headers.update(headers)
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        final_headers["Content-Type"] = "application/json"
-
-    attempts = retries + 1 if method.upper() == "GET" else 1
-    last_error: Exception | None = None
-
-    for attempt in range(attempts):
+def request(url, *, method="GET", headers=None, data=None, timeout=15, retries=2):
+    _check_scheme(url)
+    body = None
+    json_body = False
+    if data is not None:
+        if isinstance(data, (bytes, bytearray)):
+            body = bytes(data)
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        else:
+            body = json.dumps(data).encode("utf-8")
+            json_body = True
+    attempt = 0
+    while True:
+        attempt += 1
+        req = urllib.request.Request(url, data=body, method=method)
+        for key, value in (headers or {}).items():
+            req.add_header(key, value)
+        if json_body:
+            req.add_header("Content-Type", "application/json")
         try:
-            req = urllib.request.Request(url, data=data, headers=final_headers, method=method.upper())
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, resp.read()
+                return resp.status, resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
-            # 4xx 不重试，5xx 可重试
-            if exc.code < 500 or attempt == attempts - 1:
-                raise HttpError("http", f"{exc.code} {_safe_url(url)}", exc.code) from None
-            last_error = exc
-        except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
-            last_error = exc
-            if attempt == attempts - 1:
-                raise HttpError("network", f"{type(exc).__name__} {_safe_url(url)}") from None
-        if attempt < attempts - 1:
-            time.sleep(1.5 * (attempt + 1))
-
-    raise HttpError("network", f"{type(last_error).__name__} {_safe_url(url)}")
+            if method == "GET" and exc.code in (429, 500, 502, 503, 504) and attempt <= retries:
+                time.sleep(min(2 ** attempt, 8))
+                continue
+            raise HttpError(f"{method} {safe_url(url)} 返回 {exc.code}", status=exc.code) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if method == "GET" and attempt <= retries:
+                time.sleep(min(2 ** attempt, 8))
+                continue
+            raise HttpError(f"{method} {safe_url(url)} 连接失败：{exc.__class__.__name__}") from exc
 
 
-def get_json(
-    url: str,
-    *,
-    headers: dict[str, str] | None = None,
-    timeout: int = 15,
-    retries: int = 2,
-) -> Any:
-    status, payload = request(url, headers=headers, timeout=timeout, retries=retries)
-    if not payload:
-        return None
+def get_json(url, *, headers=None, timeout=15, retries=2):
+    status, text = request(url, headers=headers, timeout=timeout, retries=retries)
+    if not text.strip():
+        raise HttpError(f"GET {safe_url(url)} 返回空响应", status=status)
     try:
-        return json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HttpError("json", f"响应不是合法 JSON：{_safe_url(url)}") from exc
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise HttpError(f"GET {safe_url(url)} 返回非 JSON", status=status) from exc
 
 
-def post_json(
-    url: str,
-    *,
-    headers: dict[str, str] | None = None,
-    body: dict[str, Any] | None = None,
-    timeout: int = 15,
-) -> tuple[int, Any]:
-    status, payload = request(url, method="POST", headers=headers, body=body, timeout=timeout, retries=0)
-    if not payload:
-        return status, None
+def post_json(url, payload, *, headers=None, timeout=15):
+    status, text = request(url, method="POST", headers=headers, data=payload,
+                           timeout=timeout, retries=0)
+    if not text.strip():
+        return {"status": status, "body": ""}
     try:
-        return status, json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return status, None
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"status": status, "body": text[:500]}

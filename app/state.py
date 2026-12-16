@@ -1,12 +1,17 @@
-"""状态文件：重试预算与任务锁，原子写，权限 600。"""
+"""状态文件：重试提醒预算、上轮快照、运行标记。
+
+全部原子写（os.replace）+ 权限 600，避免断电产生半截 JSON。
+时间统一走 clock（UTC+8），不用系统时区，避免容器 TZ 不同导致「今天」错位。
+"""
 from __future__ import annotations
 
 import json
 import os
 import tempfile
-from datetime import date
 from pathlib import Path
 from typing import Any
+
+from . import clock
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
@@ -36,14 +41,19 @@ def load(path: str) -> dict[str, Any]:
 
 
 class Budget:
-    """每条记录的重试预算：每天 1 次，累计 3 次止损。"""
+    """提醒预算：同一条记录每天最多提醒 1 次，累计 3 次后不再提醒。
+
+    注意这是「提醒」预算，不是「重试」预算。MoviePilot 没有通用的
+    单条重试接口，本工具不假装能自动重试，只负责把该人工处理的条目
+    收敛成一份待办清单，并限制重复打扰。
+    """
 
     def __init__(self, path: str, *, per_day: int = 1, total: int = 3):
         self.path = path
         self.per_day = per_day
         self.total = total
         self.data = load(path)
-        self.today = date.today().isoformat()
+        self.today = clock.now().date().isoformat()
 
     def _entry(self, key: str) -> dict[str, Any]:
         entries = self.data.setdefault("retry", {})
@@ -65,5 +75,51 @@ class Budget:
         entry["day_count"] += 1
         entry["total"] += 1
 
+    def exhausted(self, key: str) -> bool:
+        return self._entry(key)["total"] >= self.total
+
+    def prune(self, keep_keys: set[str]) -> None:
+        """清掉已经不再出现的记录，避免状态文件无限增长。"""
+        entries = self.data.get("retry")
+        if not isinstance(entries, dict):
+            return
+        for key in list(entries):
+            if key not in keep_keys:
+                entries.pop(key, None)
+
     def save(self) -> None:
         _atomic_write(Path(self.path), self.data)
+
+
+class Snapshot:
+    """上一轮每条目的状态，用于算「新增异常 / 已恢复 / 持续异常」。
+
+    没有对比就会每天推同样的异常，用户很快会关掉通知。
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        data = load(path)
+        items = data.get("items")
+        self.items: dict[str, str] = items if isinstance(items, dict) else {}
+        self.stamp = str(data.get("stamp") or "")
+
+    def status_of(self, key: str) -> str | None:
+        return self.items.get(key)
+
+    def save(self, items: dict[str, str], stamp: str) -> None:
+        _atomic_write(Path(self.path), {"stamp": stamp, "items": items})
+
+
+def mark_run(state_dir: str, *, ok: bool, stamp: str) -> None:
+    """记录最近一次运行，供容器健康检查判断是否卡死。"""
+    _atomic_write(Path(state_dir) / "last_run.json", {
+        "stamp": stamp,
+        "ok": ok,
+        "at": clock.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "epoch": int(clock.now().timestamp()),
+    })
+
+
+def last_run(state_dir: str) -> dict[str, Any]:
+    return load(str(Path(state_dir) / "last_run.json"))

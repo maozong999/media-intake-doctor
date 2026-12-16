@@ -1,83 +1,81 @@
-"""失败记录分类与重试预算。
+"""失败记录分类。
 
-分类口径：
-- skip：overwrite 阶段「源文件与目标相同，已跳过覆盖」，属于幂等成功，不算失败。
-- permanent：源文件不存在、权限不足、路径非法，重试无意义。
-- transient：网络、超时、5xx，可重试。
-- unknown：其余，保守不重试。
+MoviePilot 没有通用的单条重试接口，所以这里只做分类，不假装能重试。
+分类的意义是：告诉用户哪些值得再试、哪些重试也没用、哪些其实是幂等跳过。
 
-重试预算：每条每天最多 1 次，累计 3 次止损，状态落盘。
+旧实现把 "skip" 当关键字匹配，会把 "skipped due to error" 这类真实失败
+误判成跳过；把 "not found" 一律当永久失败，会把 API 404 和源文件缺失混在一起。
+这里改成组合判断。
 """
 from __future__ import annotations
 
-import json
-import os
-import tempfile
-from dataclasses import dataclass, field
-from datetime import date
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 
-SKIP_HINTS = ("已跳过覆盖", "源文件和目标文件相同", "already exists", "skip")
-PERMANENT_HINTS = ("源文件不存在", "no such file", "permission denied", "权限",
-                   "invalid path", "路径非法", "not found")
-TRANSIENT_HINTS = ("timeout", "timed out", "connection", "502", "503", "504",
-                   "temporarily", "network", "reset by peer")
+SKIP_HINTS = ("已存在", "跳过整理", "overwrite", "same file", "目标文件已存在")
+PERMANENT_HINTS = ("源文件不存在", "no such file", "permission denied", "权限不足",
+                   "路径非法", "invalid path", "disk full", "空间不足", "只读文件系统")
+TRANSIENT_HINTS = ("timeout", "timed out", "超时", "connection", "连接", "reset",
+                   "temporarily", "502", "503", "504", "429", "rate limit", "网络")
 
 
 @dataclass
 class Failure:
-    record_id: str
-    title: str
-    dest: str
-    stage: str
-    errmsg: str
+    title: str = ""
+    stage: str = ""
     category: str = "unknown"
+    errmsg: str = ""
     retry_count: int = 0
+    record_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "record_id": self.record_id,
             "title": self.title,
-            "dest": self.dest,
             "stage": self.stage,
-            "errmsg": self.errmsg[:300],
             "category": self.category,
+            "errmsg": self.errmsg,
             "retry_count": self.retry_count,
+            "id": self.record_id,
         }
 
 
-def classify(record: dict[str, Any]) -> Failure:
-    errmsg = str(record.get("errmsg") or "")
-    stage = str(record.get("failure_stage") or "")
+def classify_one(record: dict[str, Any]) -> Failure:
+    errmsg = str(record.get("errmsg") or record.get("message") or "").strip()
     lowered = errmsg.lower()
-
-    if stage == "overwrite" or any(hint.lower() in lowered for hint in SKIP_HINTS):
-        category = "skip"
-    elif any(hint.lower() in lowered for hint in PERMANENT_HINTS):
-        category = "permanent"
-    elif any(hint.lower() in lowered for hint in TRANSIENT_HINTS):
-        category = "transient"
-    else:
-        category = "unknown"
-
-    return Failure(
-        record_id=str(record.get("id") or ""),
+    failure = Failure(
         title=str(record.get("title") or ""),
-        dest=str(record.get("dest") or ""),
-        stage=stage,
+        stage=str(record.get("stage") or ""),
         errmsg=errmsg,
-        category=category,
         retry_count=int(record.get("retry_count") or 0),
+        record_id=str(record.get("id") or ""),
     )
 
+    if any(hint in lowered for hint in SKIP_HINTS):
+        failure.category = "skip"
+    elif any(hint in lowered for hint in PERMANENT_HINTS):
+        failure.category = "permanent"
+    elif any(hint in lowered for hint in TRANSIENT_HINTS):
+        failure.category = "transient"
+    else:
+        failure.category = "unknown"
+    return failure
 
-def classify_all(records: list[dict[str, Any]]) -> list[Failure]:
-    return [classify(record) for record in records]
+
+def classify(records: list[dict[str, Any]]) -> list[Failure]:
+    """只处理失败记录，成功记录直接跳过。"""
+    failures: list[Failure] = []
+    for record in records:
+        status = str(record.get("status"))
+        if status in {"1", "True", "true"}:
+            continue
+        failures.append(classify_one(record))
+    return failures
 
 
 def summarize(failures: list[Failure]) -> dict[str, int]:
+    """统计时把 skip 单独列出，不计入待处理。"""
     counts = {"skip": 0, "permanent": 0, "transient": 0, "unknown": 0}
     for failure in failures:
         counts[failure.category] = counts.get(failure.category, 0) + 1
+    counts["actionable"] = counts["permanent"] + counts["transient"] + counts["unknown"]
     return counts
