@@ -1,0 +1,18 @@
+name: verify-pull
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 匿名检查 Docker Hub manifest（不登录）
+        run: |
+          docker manifest inspect fengshuming/media-intake-doctor:latest > /tmp/m.json
+          jq -r '.mediaType' /tmp/m.json
+          jq -r '.manifests[] | "platform: \(.platform.os)/\(.platform.architecture)"' /tmp/m.json
+      - name: 匿名拉取镜像
+        run: |
+          docker pull fengshuming/media-intake-doctor:latest
+          docker image inspect fengshuming/media-intake-doctor:latest --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}}'
