@@ -1,0 +1,29 @@
+name: verify-pull
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/verify-pull.yml'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检查 Docker Hub 多架构 manifest
+        run: |
+          set -e
+          docker buildx imagetools inspect fengshuming/media-intake-doctor:0.3.1
+          docker buildx imagetools inspect fengshuming/media-intake-doctor:latest
+      - name: 检查 GHCR 多架构 manifest
+        run: |
+          set -e
+          docker buildx imagetools inspect ghcr.io/maozong999/media-intake-doctor:0.3.1
+          docker buildx imagetools inspect ghcr.io/maozong999/media-intake-doctor:latest
+      - name: 实际拉取并运行 amd64 镜像
+        run: |
+          set -e
+          docker pull --platform linux/amd64 fengshuming/media-intake-doctor:0.3.1
+          docker run --rm --platform linux/amd64 fengshuming/media-intake-doctor:0.3.1 --version
+          docker run --rm --platform linux/amd64 --tmpfs /tmp:size=16m fengshuming/media-intake-doctor:0.3.1 --demo | head -20
